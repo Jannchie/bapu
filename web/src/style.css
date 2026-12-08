@@ -1,0 +1,111 @@
+/*
+ * 本地这一层。token、字体、元素默认样式都在 harl-ui 的 tokens.css；深浅色由 <html data-scheme> 决定。
+ * 这里只有谱面要用的几样：当前小节的高亮色、各声部的颜色。
+ */
+
+:root {
+  /* 播放到的小节：图形里的蓝 */
+  --now: var(--info);
+  --now-soft: var(--info-soft);
+
+  /* 声部：卷帘、混音器的色块。固定顺序取 chart 分类色 */
+  --part-vocals: var(--text);
+  --part-lead: var(--chart-5);
+  --part-backing: var(--chart-7);
+  --part-bass: var(--chart-1);
+  --part-guitar: var(--chart-2);
+  --part-piano: var(--chart-3);
+  --part-drums: var(--chart-4);
+  --part-other: var(--chart-other);
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+code,
+kbd,
+.font-mono {
+  font-family: var(--font-mono);
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+}
+
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--line-2);
+  border: 3px solid transparent;
+  background-clip: content-box;
+  border-radius: 999px;
+}
+
+/* 混音器、预设里的音量条 */
+.range {
+  --range-fill: var(--text-2);
+
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  margin: 0;
+  border-radius: var(--radius-full);
+  background: linear-gradient(to right, var(--range-fill) var(--pct, 0%), var(--groove) var(--pct, 0%));
+  outline: none;
+  cursor: pointer;
+}
+
+.range:hover,
+.range:focus-visible {
+  --range-fill: var(--text);
+}
+
+.range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--text);
+  opacity: 0;
+}
+
+.range:hover::-webkit-slider-thumb,
+.range:focus-visible::-webkit-slider-thumb {
+  opacity: 1;
+}
+
+.range::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: none;
+  border-radius: 50%;
+  background: var(--text);
+}
+
+.fade-enter-active,
+.fade-leave-active {
+  transition: opacity 150ms ease;
+}
+
+.fade-enter-from,
+.fade-leave-to {
+  opacity: 0;
+}

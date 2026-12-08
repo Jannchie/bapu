@@ -1,0 +1,8 @@
+data/
+out/
+.venv/
+__pycache__/
+node_modules/
+dist/
+*.pyc
+tools/
