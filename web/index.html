@@ -3,19 +3,19 @@
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>扒谱</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" media="print" onload="this.media='all'" />
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500&display=swap" media="print" onload="this.media='all'" />
     <script>
-      // 首帧前定好配色；和 harl-ui 的 scheme.ts 用同一个 key
+      // 首帧前定好配色；和 src/scheme.ts 用同一个 key
       ;(function () {
-        var mode = 'system'
+        var mode
         try {
-          mode = localStorage.getItem('harl:scheme') || 'system'
+          mode = localStorage.getItem('bapu.scheme')
         } catch (e) {}
-        var dark = mode === 'dark' || (mode === 'system' && matchMedia('(prefers-color-scheme: dark)').matches)
+        var dark = mode === 'dark' || (mode !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches)
         document.documentElement.dataset.scheme = dark ? 'dark' : 'light'
       })()
     </script>

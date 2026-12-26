@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import { scheme } from 'harl-ui/scheme'
+import { RButton, RPopover, useConfirm } from '@roku-ui/vue'
 import type { Analysis, NoteData, Part } from '../api'
 import { now } from '../clock'
 import { engine } from '../engine'
+import { scheme } from '../scheme'
 
 const props = defineProps<{ analysis: Analysis; parts: Part[] }>()
 const emit = defineEmits<{
@@ -193,9 +194,12 @@ function travel(from: typeof undoStack, to: typeof undoStack) {
 const undo = () => travel(undoStack, redoStack)
 const redo = () => travel(redoStack, undoStack)
 
-function reset() {
+const { confirm } = useConfirm()
+async function reset() {
   const m = melody.value
-  if (m && confirm('丢掉对旋律的全部修改，回到模型的转写结果？')) emit('reset', m.id)
+  if (!m) return
+  const yes = await confirm({ title: '恢复模型结果？', message: '对旋律的全部修改会丢掉。', confirmLabel: '恢复', danger: true })
+  if (yes) emit('reset', m.id)
 }
 
 function audition(pitch: number) {
@@ -469,7 +473,7 @@ function draw() {
     ctx.stroke()
   })
   // 和弦名
-  ctx.font = `600 11px ${COLORS.fontBody}`
+  ctx.font = `500 11px ${COLORS.fontBody}`
   ctx.fillStyle = COLORS['text-2']
   for (const ch of props.analysis.chords) {
     if (ch.root === null || ch.end < view.value || ch.start > t1) continue
@@ -493,6 +497,20 @@ function draw() {
       if (edit && sel.value.has(i)) selBoxes.push([nx, y(n.pitch) + 1, nw, Math.max(2, rowH - 2)])
     }
     ctx.globalAlpha = 1
+  }
+  // 歌词：字写在旋律音符的左上方
+  const mel = melody.value
+  if (mel && shown(mel)) {
+    ctx.font = `500 12px ${COLORS.fontBody}`
+    ctx.fillStyle = COLORS.text
+    ctx.textBaseline = 'bottom'
+    const edit = editing.value
+    for (let i = 0; i < mel.notes.length; i++) {
+      const n = (edit && d?.notes.get(i)) || mel.notes[i]
+      if (!n.lyric || n.offset < view.value || n.onset > t1) continue
+      ctx.fillText(n.lyric, x(n.onset), y(n.pitch) - 1)
+    }
+    ctx.textBaseline = 'alphabetic'
   }
   ctx.strokeStyle = COLORS.now
   ctx.lineWidth = 2
@@ -586,40 +604,56 @@ function onResizeKey(e: KeyboardEvent) {
   height.value = Math.min(MAX_H, Math.max(MIN_H, height.value + d))
 }
 
-const TIP_VIEW = '滚轮平移，Ctrl + 滚轮缩放'
-const TIP_EDIT = `${TIP_VIEW}\n拖空白处框选，Shift 加选；拖动音符改位置和音高（选中的一起动），拖两端改起止，Alt 不吸附拍子\n双击空白加音符；↑↓ 改音高（Shift 一个八度），←→ 换选中的音，Delete 删除，Ctrl + A 全选`
+/** 卷帘上的手势和按键；编辑旋律时多出后面两组 */
+const HELP = computed(() => [
+  { title: '视图', rows: [['平移', '滚轮'], ['缩放', 'Ctrl', '滚轮']] },
+  ...(editing.value
+    ? [
+        { title: '鼠标', rows: [['框选', '拖空白处'], ['加选', 'Shift', '拖'], ['移动、改音高', '拖音符'], ['改起止', '拖两端'], ['不吸附拍子', 'Alt', '拖'], ['加音符', '双击空白']] },
+        { title: '键盘', rows: [['改音高', '↑', '↓'], ['移八度', 'Shift', '↑', '↓'], ['换选中的音', '←', '→'], ['删除', 'Delete'], ['全选', 'Ctrl', 'A'], ['撤销', 'Ctrl', 'Z'], ['重做', 'Ctrl', 'Shift', 'Z']] },
+      ]
+    : []),
+])
 </script>
 
 <template>
   <div class="roll">
     <div class="legend">
-      <label v-for="p in [...layers].reverse()" :key="p.id" class="legend__item">
-        <input type="checkbox" :checked="shown(p)" @change="visible[p.id] = ($event.target as HTMLInputElement).checked" />
-        <i :style="{ background: `var(--part-${p.id}, var(--chart-other))` }" />{{ p.label }}
-        <span v-if="p.edited" class="legend__edited">已修改</span>
+      <label v-for="p in [...layers].reverse()" :key="p.id" class="choice">
+        <input type="checkbox" class="checkbox" :checked="shown(p)" @change="visible[p.id] = ($event.target as HTMLInputElement).checked" />
+        <span class="swatch" :style="{ background: `var(--part-${p.id}, var(--chart-other))` }" aria-hidden="true" />{{ p.label }}
+        <span v-if="p.edited" class="chip chip--sm">已修改</span>
       </label>
-      <div v-if="melody" class="roll__tools">
-        <template v-if="editing">
-          <button type="button" class="icon-btn icon-btn--sm" aria-label="撤销" title="撤销（Ctrl + Z）" :disabled="!undoStack.length" @click="undo">
-            <span class="i-jannchie-undo" aria-hidden="true" />
-          </button>
-          <button type="button" class="icon-btn icon-btn--sm" aria-label="重做" title="重做（Ctrl + Shift + Z）" :disabled="!redoStack.length" @click="redo">
-            <span class="i-jannchie-redo" aria-hidden="true" />
-          </button>
-          <button v-if="melody.edited" type="button" class="btn btn--sm btn--ghost" @click="reset">
-            <span class="i-jannchie-reset" aria-hidden="true" />恢复模型结果
-          </button>
+      <div class="roll__tools">
+        <template v-if="melody && editing">
+          <RButton icon="i-jannchie-undo" label="撤销" size="sm" :disabled="!undoStack.length" @click="undo" />
+          <RButton icon="i-jannchie-redo" label="重做" size="sm" :disabled="!redoStack.length" @click="redo" />
+          <RButton v-if="melody.edited" icon="i-jannchie-reset" size="sm" variant="ghost" @click="reset">恢复模型结果</RButton>
         </template>
-        <button type="button" class="chip chip--sm" :aria-pressed="editing" @click="toggleEditing">
-          <span class="i-jannchie-edit" aria-hidden="true" />编辑{{ melody.label }}
-        </button>
+        <RButton v-if="melody" icon="i-jannchie-edit" size="sm" :pressed="editing" @click="toggleEditing">编辑{{ melody.label }}</RButton>
+        <RPopover align="end">
+          <template #trigger="{ toggle, attrs }">
+            <RButton icon="i-jannchie-keyboard" label="操作说明" size="sm" v-bind="attrs" @click="toggle" />
+          </template>
+          <div class="max-h-[70vh] w-64 overflow-y-auto p-3">
+            <section v-for="g in HELP" :key="g.title" class="help">
+              <h3 class="group-label px-0">{{ g.title }}</h3>
+              <dl class="shortcuts">
+                <div v-for="[name, ...keys] in g.rows" :key="name" class="shortcuts__row">
+                  <dt>{{ name }}</dt>
+                  <dd><kbd v-for="k in keys" :key="k" class="kbd">{{ k }}</kbd></dd>
+                </div>
+              </dl>
+            </section>
+          </div>
+        </RPopover>
       </div>
     </div>
     <div ref="host" class="canvas-host">
       <canvas
         ref="canvas"
         tabindex="0"
-        :title="editing ? TIP_EDIT : TIP_VIEW"
+        :data-own-arrows="editing || undefined"
         @wheel="onWheel"
         @pointerdown="onPointerDown"
         @pointermove="onPointerMove"
@@ -638,7 +672,6 @@ const TIP_EDIT = `${TIP_VIEW}\n拖空白处框选，Shift 加选；拖动音符�
       :aria-valuemin="MIN_H"
       :aria-valuemax="MAX_H"
       tabindex="0"
-      title="拖动调整卷帘高度"
       @pointerdown.prevent="startResize"
       @keydown="onResizeKey"
     />
@@ -648,31 +681,13 @@ const TIP_EDIT = `${TIP_VIEW}\n拖空白处框选，Shift 加选；拖动音符�
 <style scoped>
 .legend {
   display: flex;
-  gap: 1rem;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
   align-items: center;
   padding: 0 0 0.625rem;
-  font-size: 0.8125rem;
-  color: var(--text-2);
 }
-.legend__item {
-  display: flex;
-  align-items: center;
-  gap: 0.375rem;
-  cursor: pointer;
-}
-.legend input {
-  accent-color: var(--text);
-  margin: 0;
-}
-.legend i {
-  width: 0.875rem;
-  height: 0.375rem;
-  border-radius: 2px;
-  display: inline-block;
-}
-.legend__edited {
-  font-size: 0.75rem;
-  color: var(--text-3);
+.help + .help {
+  margin-top: 0.75rem;
 }
 .roll__tools {
   display: flex;
@@ -718,7 +733,7 @@ canvas {
   touch-action: none;
 }
 canvas:focus-visible {
-  outline: 2px solid var(--text-3);
+  outline: 2px solid var(--focus);
   outline-offset: -2px;
 }
 </style>

@@ -1,12 +1,22 @@
 <script setup lang="ts">
-import Segmented from 'harl-ui/Segmented.vue'
+import { hasOpenLayer, RButton, RPopover, RSegmented, RSelect, vTooltip } from '@roku-ui/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Analysis } from '../api'
 import { barAt, fmtTime, now } from '../clock'
-import { engine, isMidi, partOf, PRESETS, type Preset, type TrackState } from '../engine'
+import { engine, isMidi, nextRate, partOf, PRESETS, RATE_OPTIONS, type Preset, type TrackState } from '../engine'
 
+defineOptions({ name: 'PlaybackTransport' })
 const props = defineProps<{ analysis: Analysis | null }>()
 const st = engine.state
+
+/** 变速播放（不变调）：[ ] 键一档一档调 */
+const rate = computed<string | null>({
+  get: () => String(st.rate),
+  set: v => engine.setRate(Number(v)),
+})
+function stepRate(d: number) {
+  engine.setRate(nextRate(st.rate, d))
+}
 
 const barLabel = computed(() => {
   if (!props.analysis) return '–'
@@ -77,37 +87,99 @@ const groups = computed(() => {
   ].filter(g => g.tracks.length)
 })
 
-function toggleTrack(t: TrackState) {
-  t.on = !t.on
-  engine.applyMix()
+const onIds = () => engine.onIds()
+
+/** 独奏之前开着的轨：再点一次独奏中的那一轨就回到这一组。换曲、点预设、多选之后作废 */
+const beforeSolo = ref<string[] | null>(null)
+
+/**
+ * 单击独奏这一轨（只听它）；独奏中再点它，回到独奏前的组合。按住 Ctrl / ⌘ / Shift 是多选：只开关这一轨。
+ * 节拍器只是开关。
+ */
+function pick(t: TrackState, e: MouseEvent) {
+  if (t.id === 'click' || e.ctrlKey || e.metaKey || e.shiftKey) {
+    t.on = !t.on
+    engine.applyMix()
+    if (t.id !== 'click') beforeSolo.value = null
+  } else if (beforeSolo.value && onIds().join() === t.id) {
+    unsolo()
+  } else {
+    beforeSolo.value ??= onIds()
+    engine.setOn([t.id])
+  }
 }
 
-function solo(t: TrackState) {
-  st.tracks.forEach(x => {
-    if (x.id !== 'click') x.on = x.id === t.id
+function unsolo() {
+  if (!beforeSolo.value) return
+  engine.setOn(beforeSolo.value)
+  beforeSolo.value = null
+}
+
+watch(() => st.tracks.map(t => t.id).join(), () => {
+  beforeSolo.value = null
+  swapped = null
+})
+
+/** 原声 / MIDI：正在听的声部整体换成另一种来源，独奏也跟着换（独奏人声分轨 → 独奏人声 MIDI） */
+const canSwitch = computed(() => st.tracks.some(t => isMidi(t.id)) && st.tracks.some(t => !isMidi(t.id) && t.id !== 'click'))
+const sideOptions: { value: 'audio' | 'midi'; label: string }[] = [
+  { value: 'audio', label: '原声' },
+  { value: 'midi', label: 'MIDI' },
+]
+const side = computed<'audio' | 'midi' | null>({
+  get: () => {
+    const s = engine.side()
+    return s === 'audio' || s === 'midi' ? s : null
+  },
+  set: to => to && switchSide(to),
+})
+
+/**
+ * 上一次换来源前后的样子。换过去再换回来时原样恢复，不重新推算：
+ * 独奏主唱换成人声 MIDI，换回来还是主唱，不会变成主唱 + 和声
+ */
+type Snapshot = { on: string[]; beforeSolo: string[] | null }
+let swapped: { from: Snapshot; to: Snapshot } | null = null
+const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every(x => b.includes(x))
+
+function switchSide(to: 'audio' | 'midi') {
+  const now = { on: onIds(), beforeSolo: beforeSolo.value }
+  if (swapped && sameSet(now.on, swapped.to.on) && engine.sideOf(swapped.from.on) === to) {
+    engine.setOn(swapped.from.on)
+    beforeSolo.value = swapped.from.beforeSolo
+    swapped = { from: swapped.to, to: swapped.from }
+    return
+  }
+  if (beforeSolo.value) beforeSolo.value = engine.toSide(beforeSolo.value, to)
+  engine.setOn(engine.toSide(now.on, to))
+  swapped = { from: now, to: { on: onIds(), beforeSolo: beforeSolo.value } }
+}
+
+/** 正在独奏：独奏前的组合还记着，并且只开着一轨 */
+const soloing = computed(() => !!beforeSolo.value && onIds().length === 1)
+
+const presetOptions = computed(() => (Object.keys(PRESETS) as Preset[])
+  .filter(k => {
+    if (k === 'solo') return !!props.analysis?.solo_source
+    if (k === 'source') return st.tracks.some(t => t.id === 'source')
+    if (k === 'midi') return true
+    if (k === 'compare' && props.analysis?.midi_input && !props.analysis.solo_source) return false
+    return st.tracks.some(t => t.id !== 'source' && t.id !== 'click' && !isMidi(t.id))
   })
-  engine.applyMix()
-}
-
-const presetOptions = (Object.keys(PRESETS) as Preset[]).map(k => ({ value: k, label: PRESETS[k].label }))
+  .map(k => ({ value: k, label: PRESETS[k].label })))
 const preset = computed<Preset | null>({
   get: () => {
-    void st.tracks.map(t => t.on)
     return engine.currentPreset()
   },
-  set: p => p && engine.applyPreset(p),
+  set: p => {
+    if (!p) return
+    beforeSolo.value = null
+    engine.applyPreset(p)
+  },
 })
 
 // 音量浮层
 const mixOpen = ref(false)
-const mixRoot = ref<HTMLElement>()
-function outside(e: PointerEvent) {
-  if (!mixRoot.value?.contains(e.target as Node)) mixOpen.value = false
-}
-watch(mixOpen, on => {
-  if (on) document.addEventListener('pointerdown', outside, true)
-  else document.removeEventListener('pointerdown', outside, true)
-})
 
 /** 最近一次用指针点到的控件所在的组：键盘 Tab 过去的才把方向键让给它 */
 let pointed: Element | null = null
@@ -118,18 +190,25 @@ function onPointer(e: PointerEvent) {
 function onKey(e: KeyboardEvent) {
   if (e.key === 'Tab') pointed = null
   const el = e.target as HTMLElement
-  if (e.key === 'Escape' && mixOpen.value) {
-    mixOpen.value = false
-    return
-  }
+  // 开着对话框、菜单、下拉时按键归它们；音量浮层例外，边听边调时空格、跳小节照常
+  if (hasOpenLayer() && !mixOpen.value) return
   if (e.ctrlKey || e.metaKey || e.altKey) return
   // 文本框、下拉框里的按键归它们自己
   if (el.closest('input:not([type="range"]), select, textarea, [role="combobox"], [contenteditable]')) return
-  if (e.code === 'Space') {
+  if (e.code === 'BracketLeft' || e.code === 'BracketRight') {
+    e.preventDefault()
+    stepRate(e.code === 'BracketLeft' ? -1 : 1)
+  } else if (e.code === 'KeyM' && canSwitch.value) {
+    // 原声 ⇄ MIDI；两种都有时先换成 MIDI
+    e.preventDefault()
+    switchSide(engine.side() === 'midi' ? 'audio' : 'midi')
+  } else if (e.code === 'Space') {
     // 焦点停在刚点过的按钮上时，空格也是播放 / 暂停，不是再按一次那个按钮
     e.preventDefault()
     engine.toggle()
   } else if (e.code === 'ArrowLeft' || e.code === 'ArrowRight') {
+    // 正在编辑的卷帘：方向键是换选中的音
+    if (el.closest('[data-own-arrows]')) return
     // 用键盘走到分段选择、滑块上时，方向键归它们；鼠标点过之后焦点虽然还在那儿，方向键仍是跳小节
     const widget = el.closest('[role="radio"], [role="slider"], input')
     if (widget && !pointed?.contains(widget)) return
@@ -151,28 +230,27 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey, true)
   window.removeEventListener('pointerdown', onPointer, true)
-  document.removeEventListener('pointerdown', outside, true)
 })
 </script>
 
 <template>
   <footer class="deck">
-    <button
-      type="button"
-      class="icon-btn icon-btn--primary icon-btn--round icon-btn--lg deck__play"
-      :disabled="!analysis || st.loading"
-      :aria-label="st.playing ? '暂停' : '播放'"
-      :title="`${st.playing ? '暂停' : '播放'}（空格）`"
+    <RButton
+      :icon="st.playing ? 'i-jannchie-fill-pause' : 'i-jannchie-fill-play'"
+      :label="`${st.playing ? '暂停' : '播放'}（空格）`"
+      variant="primary"
+      size="lg"
+      round
+      :loading="st.loading"
+      :disabled="!analysis"
       aria-keyshortcuts="Space"
       @click="engine.toggle()"
-    >
-      <span :class="st.playing ? 'i-jannchie-pause' : 'i-jannchie-play'" aria-hidden="true" />
-    </button>
+    />
 
     <div class="deck__readout">
-      <span class="deck__time num">{{ fmtTime(shown) }}<span class="ink-soft"> / {{ fmtTime(st.duration) }}</span></span>
+      <span class="deck__time num">{{ fmtTime(shown) }}<span class="text-text-3"> / {{ fmtTime(st.duration) }}</span></span>
       <span class="deck__where">
-        <span class="ink-soft">小节</span> <span class="num">{{ barLabel }}</span>
+        <span class="text-text-3">小节</span> <span class="num">{{ barLabel }}</span>
         <span v-if="chordLabel" class="deck__chord">{{ chordLabel }}</span>
       </span>
     </div>
@@ -197,22 +275,41 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <Segmented v-model="preset" :options="presetOptions" label="听什么" small class="deck__presets" :disabled="!analysis" />
+    <div class="deck__right">
+      <RSelect
+        v-model="rate"
+        v-tooltip="'播放速度，不变调（[ 慢一档，] 快一档）'"
+        :options="RATE_OPTIONS"
+        label="播放速度"
+        :set="st.rate !== 1"
+        size="sm"
+        align="end"
+        aria-keyshortcuts="[ ]"
+      />
+      <RSegmented v-model="preset" :options="presetOptions" label="听什么" size="sm" :disabled="!analysis" />
+    </div>
 
     <div class="deck__mixer">
-      <span v-if="st.loading" class="i-jannchie-loading-spinner animate-spin ink-soft" aria-label="载入分轨" />
+      <RSegmented
+        v-if="canSwitch"
+        v-model="side"
+        v-tooltip="'正在听的声部换成原声或 MIDI（M）'"
+        :options="sideOptions"
+        label="原声或 MIDI"
+        size="sm"
+        aria-keyshortcuts="M"
+      />
       <div v-for="g in groups" :key="g.id" class="deck__group" role="group" :aria-label="g.label || '节拍器'">
         <span v-if="g.label" class="deck__group-label">{{ g.label }}</span>
         <button
           v-for="t in g.tracks"
           :key="t.id"
+          v-tooltip="t.id === 'click' ? '节拍器' : `${t.label}${isMidi(t.id) ? ' MIDI' : ''}：单击独奏，Ctrl / Shift + 单击多选`"
           type="button"
-          class="chip chip--sm deck__ch"
+          class="chip"
           :class="{ 'is-pending': !t.loaded }"
           :aria-pressed="t.on"
-          :title="t.id === 'click' ? '节拍器' : `${t.label}${isMidi(t.id) ? ' MIDI' : ''}：单击开关，双击独奏`"
-          @click="toggleTrack(t)"
-          @dblclick="t.id !== 'click' && solo(t)"
+          @click="pick(t, $event)"
         >
           <span v-if="t.id === 'click'" class="i-jannchie-metronome" aria-label="节拍器" />
           <template v-else>
@@ -221,42 +318,34 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <div ref="mixRoot" class="relative">
-        <button
-          type="button"
-          class="icon-btn icon-btn--sm"
-          aria-label="音量"
-          title="音量"
-          :aria-expanded="mixOpen"
-          :disabled="!st.tracks.length"
-          @click="mixOpen = !mixOpen"
-        >
-          <span class="i-jannchie-volume" aria-hidden="true" />
-        </button>
-        <Transition name="menu">
-          <div v-if="mixOpen" class="popover deck__mixpop">
-            <template v-for="g in groups" :key="g.id">
-              <p v-if="g.label" class="group-label deck__mixhead">{{ g.label }}</p>
-              <hr v-else class="divider deck__mixsep" />
-              <label v-for="t in g.tracks" :key="t.id" class="deck__mixrow" :class="{ 'is-off': !t.on }">
-                <span class="deck__mixname">{{ t.label }}</span>
-                <input
-                  v-model.number="t.volume"
-                  class="range"
-                  type="range"
-                  min="0"
-                  max="1.5"
-                  step="0.01"
-                  :style="{ '--pct': `${(t.volume / 1.5) * 100}%` }"
-                  :aria-label="`${t.label}${isMidi(t.id) ? ' MIDI' : ''}音量`"
-                  @input="engine.applyMix()"
-                />
-                <span class="deck__mixval num">{{ Math.round(t.volume * 100) }}</span>
-              </label>
-            </template>
-          </div>
-        </Transition>
-      </div>
+      <RButton v-if="soloing" icon="i-jannchie-undo" size="sm" variant="ghost" @click="unsolo">取消独奏</RButton>
+
+      <RPopover v-model:open="mixOpen" align="end">
+        <template #trigger="{ toggle, attrs }">
+          <RButton icon="i-jannchie-volume" label="音量" size="sm" :disabled="!st.tracks.length" v-bind="attrs" @click="toggle" />
+        </template>
+        <div class="max-h-[60vh] w-76 overflow-y-auto px-3 py-2">
+          <template v-for="g in groups" :key="g.id">
+            <p v-if="g.label" class="group-label px-0">{{ g.label }}</p>
+            <hr v-else class="divider my-2" />
+            <label v-for="t in g.tracks" :key="t.id" class="mix" :class="{ 'is-off': !t.on }">
+              <span>{{ t.label }}</span>
+              <input
+                v-model.number="t.volume"
+                class="slider"
+                type="range"
+                min="0"
+                max="1.5"
+                step="0.01"
+                :style="{ '--value': `${(t.volume / 1.5) * 100}%` }"
+                :aria-label="`${t.label}${isMidi(t.id) ? ' MIDI' : ''}音量`"
+                @input="engine.applyMix()"
+              />
+              <span class="mix__value num">{{ Math.round(t.volume * 100) }}</span>
+            </label>
+          </template>
+        </div>
+      </RPopover>
     </div>
   </footer>
 </template>
@@ -264,7 +353,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .deck {
   display: grid;
-  grid-template-columns: auto minmax(7.5rem, auto) minmax(10rem, 1fr) auto auto;
+  grid-template-columns: auto minmax(7.5rem, auto) minmax(10rem, 1fr) auto;
   align-items: center;
   gap: 1.25rem;
   min-height: 4.5rem;
@@ -283,7 +372,7 @@ onBeforeUnmount(() => {
   font-weight: 500;
 }
 
-.deck__time .ink-soft {
+.deck__time span {
   font-size: 0.75rem;
   font-weight: 400;
 }
@@ -298,7 +387,7 @@ onBeforeUnmount(() => {
 
 .deck__chord {
   margin-left: 0.5rem;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text);
 }
 
@@ -357,7 +446,15 @@ onBeforeUnmount(() => {
   transform: translate(-50%, -50%) scale(1);
 }
 
+.deck__right {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
 .deck__mixer {
+  grid-column: 1 / -1;
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 0.75rem;
@@ -365,6 +462,7 @@ onBeforeUnmount(() => {
 }
 
 .deck__group {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 0.25rem;
@@ -377,25 +475,15 @@ onBeforeUnmount(() => {
   color: var(--text-3);
 }
 
-.deck__ch {
-  gap: 0.3125rem;
-}
-
-.deck__ch:not([aria-pressed='true']) {
-  background: transparent;
-  color: var(--text-3);
-}
-
-.deck__ch:not([aria-pressed='true']):hover {
-  background: var(--fill);
-  color: var(--text-2);
-}
-
-.deck__ch.is-pending {
+.is-pending {
   opacity: 0.45;
 }
 
-.deck__ch:not([aria-pressed='true']) .deck__dot {
+.chip:not([aria-pressed='true']) .deck__dot {
+  opacity: 0.5;
+}
+
+.deck__dot {
   opacity: 0.35;
 }
 
@@ -405,39 +493,20 @@ onBeforeUnmount(() => {
   border-radius: 50%;
 }
 
-.deck__mixpop {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 0.5rem);
-  z-index: 40;
+.mix {
   display: grid;
-  gap: 0.125rem;
-  width: 17rem;
-  padding: 0.5rem 0.75rem 0.625rem;
-}
-
-.deck__mixhead {
-  padding: 0.375rem 0 0.125rem;
-}
-
-.deck__mixsep {
-  margin: 0.375rem 0 0.25rem;
-}
-
-.deck__mixrow {
-  display: grid;
-  grid-template-columns: 3.5rem 1fr 2rem;
+  grid-template-columns: 7rem 1fr 2rem;
   align-items: center;
   gap: 0.625rem;
   min-height: 1.75rem;
   font-size: 0.8125rem;
 }
 
-.deck__mixrow.is-off {
+.mix.is-off {
   color: var(--text-3);
 }
 
-.deck__mixval {
+.mix__value {
   font-size: 0.75rem;
   text-align: right;
   color: var(--text-3);
@@ -445,14 +514,11 @@ onBeforeUnmount(() => {
 
 @media (max-width: 1280px) {
   .deck {
-    grid-template-columns: auto minmax(7.5rem, auto) minmax(10rem, 1fr) auto;
     padding: 0.5rem 1rem;
     row-gap: 0.25rem;
   }
 
   .deck__mixer {
-    grid-column: 1 / -1;
-    overflow-x: auto;
     padding-bottom: 0.25rem;
   }
 }
@@ -463,8 +529,25 @@ onBeforeUnmount(() => {
   }
 
   .deck__seek,
-  .deck__presets {
+  .deck__right {
     grid-column: 1 / -1;
+  }
+
+  /* 音轨排成一行横着滑，折行会占掉半个屏幕 */
+  .deck__right,
+  .deck__mixer {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .deck__mixer,
+  .deck__group {
+    flex-wrap: nowrap;
+  }
+
+  .deck__right > *,
+  .deck__mixer > * {
+    flex-shrink: 0;
   }
 }
 </style>

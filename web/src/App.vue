@@ -1,17 +1,23 @@
 <script setup lang="ts">
+import {
+  RButton, RConfirmHost, RDialog, RMenuHost, RResizeHandle, RSegmented, RSelect, RToastHost,
+  useConfirm, useMediaQuery, useSidebar, useToast, vTooltip,
+} from '@roku-ui/vue'
 import { computed, defineAsyncComponent, onMounted, ref, shallowRef, watch } from 'vue'
-import Segmented from 'harl-ui/Segmented.vue'
-import { api, prettyKey, type Analysis, type Download, type Job, type JobOptions, type NoteData, type Part } from './api'
+import { api, prettyKey, type Analysis, type Download, type Job, type JobOptions, type NoteData, type Part, type ScoreInfo } from './api'
 import ChordChart from './components/ChordChart.vue'
 import DownloadMenu from './components/DownloadMenu.vue'
-import FixBar from './components/FixBar.vue'
+import Inspector from './components/Inspector.vue'
 import Library from './components/Library.vue'
+import LyricsMenu from './components/LyricsMenu.vue'
 import PianoRoll from './components/PianoRoll.vue'
 import Transport from './components/Transport.vue'
 import { engine } from './engine'
 
 // alphaTab 一百多 KB 加字体，只在打开乐谱时加载
 const ScoreView = defineAsyncComponent(() => import('./components/ScoreView.vue'))
+const loadGpView = () => import('./components/GpView.vue')
+const GpView = defineAsyncComponent(loadGpView)
 
 type View = 'score' | 'chords' | 'roll'
 type ChordMode = 'symbol' | 'degree' | 'both'
@@ -23,6 +29,12 @@ const job = ref<Job | null>(null)
 const analysis = shallowRef<Analysis | null>(null)
 // 声部（带原始音符）和下载列表：选中一首歌时和 analysis 一起取；重新编排后 notes_version 变了才重取声部
 const parts = shallowRef<Part[]>([])
+const audioJob = ref('')
+const recordings = computed(() => [
+  { value: '', label: '不关联' },
+  ...jobs.value.filter(j => j.kind === 'audio' && j.state === 'done').map(j => ({ value: j.id, label: j.title })),
+])
+const recording = computed<string | null>({ get: () => audioJob.value, set: v => linkRecording(v ?? '') })
 const downloads = shallowRef<Download[]>([])
 const VIEWS = [
   { value: 'score', label: '乐谱' },
@@ -33,14 +45,50 @@ const savedView = localStorage.getItem('bapu.view') as View
 // 旧版的简谱 / 五线谱 / 六线谱视图都并进了乐谱
 const view = ref<View>(VIEWS.some(v => v.value === savedView) ? savedView : 'score')
 const chordMode = ref<ChordMode>('both')
+/** 打开着的吉他谱（PDF 还原的，或 Guitar Pro 文件） */
+const gp = shallowRef<{ id: string; name: string; bytes: Uint8Array; info: ScoreInfo } | null>(null)
+/** 正在打开吉他谱（或还不知道是什么）：底栏先占住位置，不闪一下扒谱用的那条 */
+const openingScore = computed(() => {
+  if (!selected.value || gp.value) return false
+  const kind = jobs.value.find(j => j.id === selected.value)?.kind ?? job.value?.kind
+  return kind === undefined || kind === 'score'
+})
 const dragging = ref(false)
 const uploading = ref(false)
 const arranging = ref(false)
-const error = ref('')
-const DEFAULT_OPTS: Required<JobOptions> = { tempo_factor: 1, beats_per_bar: null, bar_shift: 0, key_override: null, detail: false }
+const DEFAULT_OPTS: Required<JobOptions> = { tempo_factor: 1, bpm: null, beats_per_bar: null, bar_shift: 0, key_override: null, detail: false,
+  melody_source: '', melody_mode: 'smooth', octave: 0, max_fret: 22, fewer_shifts: true, fewer_skips: true, string_overrides: {} }
 const opts = ref<Required<JobOptions>>({ ...DEFAULT_OPTS })
 
 watch(view, v => localStorage.setItem('bapu.view', v))
+
+/** 右侧的编排面板（编排修正、主旋律与吉他谱）和左侧曲库的开合，跨曲子记住 */
+const inspector = ref(localStorage.getItem('bapu.inspector') === '1')
+const sideCollapsed = ref(localStorage.getItem('bapu.sideCollapsed') === '1')
+watch(inspector, v => localStorage.setItem('bapu.inspector', v ? '1' : '0'))
+watch(sideCollapsed, v => localStorage.setItem('bapu.sideCollapsed', v ? '1' : '0'))
+/** 编排改过默认值：面板关着时按钮上带个点 */
+const tweaked = computed(() => {
+  const o = opts.value
+  return o.tempo_factor !== 1 || o.bpm != null || o.beats_per_bar !== null || o.bar_shift !== 0 || o.key_override !== null || o.detail || !!analysis.value?.solo_source
+})
+
+const toast = useToast()
+const { confirm } = useConfirm()
+const sidebar = useSidebar()
+/** 出错：同时只留最新的一条 */
+const fail = (e: unknown) =>
+  toast.show({ message: (e as Error).message, icon: 'i-jannchie-alert-circle', tone: 'danger', key: 'error', duration: 8000 })
+
+/** 侧栏宽度，拖边线调 */
+const sideWidth = ref(232)
+/** 窄屏上编排面板放不下，改成抽屉：点了才开，不跟着宽屏记住的开合 */
+const roomy = useMediaQuery('(min-width: 1024px)')
+const drawer = ref(false)
+const inspecting = computed({
+  get: () => (roomy.value ? inspector.value : drawer.value),
+  set: v => (roomy.value ? (inspector.value = v) : (drawer.value = v)),
+})
 
 const CHORD_MODES = [
   { value: 'symbol', label: '和弦名' },
@@ -52,20 +100,20 @@ async function refreshJobs() {
   try {
     jobs.value = await api.jobs()
   } catch (e) {
-    error.value = (e as Error).message
+    fail(e)
   }
 }
 
 let poll = 0
 async function select(id: string | null) {
-  engine.stop()
+  engine.unload()
+  gp.value = null
   selected.value = id
   location.hash = id ?? ''
   analysis.value = null
   parts.value = []
   downloads.value = []
   job.value = null
-  error.value = ''
   clearTimeout(poll)
   if (!id) return
   await track(id)
@@ -76,11 +124,17 @@ async function track(id: string) {
     const j = await api.job(id)
     if (selected.value !== id) return
     job.value = j
-    if (j.state === 'done') {
+    if (j.kind === 'score') {
+      // 组件和谱一起等，换上去时一步到位
+      const [info] = await Promise.all([api.score(id), loadGpView()])
+      const bytes = info.tex == null ? await api.scoreFile(id) : new TextEncoder().encode(info.tex)
+      if (selected.value === id) gp.value = { id, name: j.title, bytes, info }
+    } else if (j.state === 'done') {
       opts.value = { ...DEFAULT_OPTS, ...(j.options ?? {}) }
       const [a, ps, files] = await Promise.all([api.analysis(id), api.parts(id), api.files(id)])
       if (selected.value !== id) return
       parts.value = ps
+      audioJob.value = files.audio_job ?? ''
       downloads.value = files.downloads
       analysis.value = a
       refreshJobs()
@@ -89,7 +143,7 @@ async function track(id: string) {
       poll = window.setTimeout(() => track(id), 800)
     }
   } catch (e) {
-    error.value = (e as Error).message
+    fail(e)
   }
 }
 
@@ -102,15 +156,40 @@ async function upload(files: FileList | null | undefined) {
     await refreshJobs()
     await select(id)
   } catch (e) {
-    error.value = (e as Error).message
+    fail(e)
   } finally {
     uploading.value = false
   }
 }
 
-async function remove(id: string) {
-  await api.remove(id)
-  if (selected.value === id) select(null)
+async function linkRecording(source: string) {
+  const id = selected.value
+  if (!id || !analysis.value) return
+  await arrangeWith(async () => {
+    const files = await api.linkAudio(id, source || null)
+    if (selected.value !== id || !analysis.value) return
+    const position = engine.time()
+    const resume = engine.state.playing
+    audioJob.value = files.audio_job ?? ''
+    downloads.value = files.downloads
+    await engine.load(id, analysis.value, parts.value, files.audio)
+    if (selected.value !== id) return
+    engine.seek(position)
+    if (resume) engine.play()
+  })
+}
+
+async function remove({ id, title, kind, collection }: Job) {
+  const message = collection ? '只从曲库移除，原来的文件还在。'
+    : kind === 'score' ? '曲库里存的这份谱会删掉，无法恢复。' : '音频、分轨和编排修改都会删掉，无法恢复。'
+  const yes = await confirm({ title: `删除「${title}」？`, message, confirmLabel: '删除', danger: true })
+  if (!yes) return
+  try {
+    await api.remove(id)
+    if (selected.value === id) select(null)
+  } catch (e) {
+    fail(e)
+  }
   refreshJobs()
 }
 
@@ -120,7 +199,7 @@ async function arrangeWith(task: () => Promise<void>) {
   try {
     await task()
   } catch (e) {
-    error.value = (e as Error).message
+    fail(e)
   } finally {
     arranging.value = false
   }
@@ -137,15 +216,36 @@ function apply(id: string, a: Analysis, ps?: Part[]) {
   engine.setAnalysis(a)
 }
 
+/** 歌词对齐完（或清掉了）：后端已经重新编排，取新的编排结果和声部 */
+function lyricsChanged() {
+  const id = selected.value
+  if (!id) return
+  return arrangeWith(async () => {
+    const [a, ps] = await Promise.all([api.analysis(id), api.parts(id)])
+    apply(id, a, ps)
+  })
+}
+
 /** 换掉一个声部 */
 const withPart = (p: Part) => parts.value.map(x => (x.id === p.id ? p : x))
+
+async function makeLead(patch: Partial<JobOptions>) {
+  const id = selected.value
+  const previous = analysis.value
+  await rearrange(patch)
+  if (selected.value !== id || analysis.value === previous) return
+  view.value = 'score'
+  if (analysis.value?.solo_source) engine.applyPreset('solo')
+}
 
 function rearrange(patch: Partial<JobOptions>) {
   const id = selected.value
   if (!id || !analysis.value) return
-  opts.value = { ...opts.value, ...patch }
+  const next = { ...opts.value, ...patch }
   return arrangeWith(async () => {
-    const a = await api.arrange(id, opts.value)
+    const a = await api.arrange(id, next)
+    if (selected.value !== id) return
+    opts.value = next
     const ps = a.notes_version !== analysis.value?.notes_version ? await api.parts(id) : undefined
     apply(id, a, ps)
   })
@@ -194,19 +294,20 @@ function resetPart(part: string) {
   })
 }
 
-const facts = computed(() => {
+/** 曲子的信息写成标题下的一行 */
+const factLine = computed(() => {
   const a = analysis.value
-  if (!a) return null
-  const modeName = a.key.mode === 'major' ? '大调' : '小调'
-  const keyRoot = prettyKey(a.key.name.replace(/m$/, ''))
-  return {
-    key: `${keyRoot} ${modeName}`,
-    tempo: Math.round(a.tempo),
-    meter: `${a.grid.beats_per_bar}/4`,
-    bars: a.bars.filter(b => !b.pickup).length,
-    cents: Math.round(a.tuning * 100),
-    unsure: a.key.confidence < 0.5,
-  }
+  if (!a) return []
+  const root = prettyKey(a.key.name.replace(/m$/, ''))
+  const unsure = a.key.confidence < 0.5
+  const cents = Math.round(a.tuning * 100)
+  return [
+    { label: '调性', value: `${root} ${a.key.mode === 'major' ? '大调' : '小调'}${unsure ? '?' : ''}`, title: unsure ? '大小调区分不确定' : '' },
+    { label: '速度', value: `♩ = ${Math.round(a.tempo)}` },
+    { label: '拍号', value: `${a.grid.beats_per_bar}/4` },
+    { label: '小节', value: `${a.bars.filter(b => !b.pickup).length} 小节` },
+    { label: '音准', value: `${cents >= 0 ? '+' : ''}${cents}¢` },
+  ]
 })
 
 function onDrop(e: DragEvent) {
@@ -219,206 +320,193 @@ onMounted(async () => {
   if (selected.value) track(selected.value)
 })
 
+let refresh = 0
 watch(jobs, list => {
+  clearTimeout(refresh)
   // 列表里还有在跑的任务就持续刷新进度
-  if (list.some(j => j.state === 'running' || j.state === 'queued')) setTimeout(refreshJobs, 1500)
+  if (list.some(j => j.state === 'running' || j.state === 'queued')) refresh = window.setTimeout(refreshJobs, 1500)
 })
+
+const percent = computed(() => Math.round((job.value?.progress ?? 0) * 100))
+/** 宽屏上收起曲库；没有打开的曲子时总是展开 */
+const collapsed = computed(() => sideCollapsed.value && !!analysis.value)
 
 const inputEl = ref<HTMLInputElement>()
 const pick = () => inputEl.value?.click()
+function onPick() {
+  upload(inputEl.value?.files)
+  // 清掉，下次选同一个文件也触发 change
+  if (inputEl.value) inputEl.value.value = ''
+}
 </script>
 
 <template>
   <div
-    class="shell bg-rail text-ink"
+    class="shell"
+    :style="{ '--sidebar-w': `${sideWidth}px` }"
     @dragover.prevent="dragging = true"
     @dragleave.self="dragging = false"
     @drop.prevent="onDrop"
   >
     <Library
-      class="shell__side"
+      :class="{ 'md:hidden': collapsed }"
       :jobs="jobs"
       :selected="selected"
       :uploading="uploading"
+      :collapsible="!!analysis"
       @select="select"
       @remove="remove"
       @upload="pick"
+      @collapse="sideCollapsed = true"
     />
-    <input ref="inputEl" type="file" accept="audio/*" hidden @change="upload(($event.target as HTMLInputElement).files)" />
+    <RResizeHandle v-if="!collapsed" v-model="sideWidth" label="曲库宽度" :min="200" :max="400" storage-key="bapu.sideWidth" />
 
-    <main class="shell__main">
-      <div v-if="!selected" class="empty-state h-full">
-        <span class="empty-icon"><span class="i-jannchie-file-music" aria-hidden="true" /></span>
-        <p class="empty-title">拖入一首歌</p>
-        <p class="empty-text">mp3 / wav / flac</p>
-        <button type="button" class="btn btn--primary" :disabled="uploading" @click="pick">
-          <span class="i-jannchie-upload" aria-hidden="true" />添加音频
-        </button>
-      </div>
-
-      <div v-else-if="job && job.state !== 'done'" class="empty-state h-full">
-        <template v-if="job.state === 'error'">
-          <span class="empty-icon empty-icon--danger"><span class="i-jannchie-alert-triangle" aria-hidden="true" /></span>
-          <p class="empty-title">{{ job.title }}</p>
-          <p class="empty-text">处理失败：{{ job.stage }}</p>
-        </template>
-        <template v-else>
-          <p class="empty-title">{{ job.title }}</p>
-          <p class="empty-text">{{ job.stage }}</p>
-          <div class="meter mt-4">
-            <span :style="{ width: `${job.progress * 100}%` }" />
-          </div>
-          <p class="empty-text num">{{ Math.round(job.progress * 100) }}%</p>
-        </template>
-      </div>
-
-      <div v-else-if="analysis && facts" class="page">
+    <GpView v-if="gp" :key="gp.id" :id="gp.id" :name="gp.name" :bytes="gp.bytes" :warnings="gp.info.warnings" :audio="gp.info.audio" @error="fail" />
+    <main v-else class="shell__panel" :class="{ 'md:ml-2': collapsed }">
+      <div v-if="analysis && selected" class="page">
         <div class="page-top">
           <header class="page-header">
-            <div class="page-header__title">
-              <h1 class="page-title">{{ analysis.title }}</h1>
-            </div>
-            <dl class="facts">
-              <div>
-                <dt>调性</dt>
-                <dd>{{ facts.key }}<span v-if="facts.unsure" class="ink-soft" title="大小调区分不确定">?</span></dd>
+            <div class="page-header__title flex-[1_1_16rem]">
+              <RButton class="shell__menu" icon="i-jannchie-menu" label="曲库" size="sm" @click="sidebar.show()" />
+              <RButton v-if="sideCollapsed" class="self-center max-md:hidden" icon="i-jannchie-panel-left-open" label="展开曲库" size="sm" @click="sideCollapsed = false" />
+              <div class="min-w-0">
+                <h1 class="page-title truncate">{{ analysis.title }}</h1>
+                <dl class="facts num">
+                  <div v-for="f in factLine" :key="f.label" v-tooltip="f.title || f.label">
+                    <dt class="sr-only">{{ f.label }}</dt>
+                    <dd>{{ f.value }}</dd>
+                  </div>
+                </dl>
               </div>
-              <div><dt>速度</dt><dd class="num">♩ {{ facts.tempo }}</dd></div>
-              <div><dt>拍号</dt><dd class="num">{{ facts.meter }}</dd></div>
-              <div><dt>小节</dt><dd class="num">{{ facts.bars }}</dd></div>
-              <div><dt>音准</dt><dd class="num">{{ facts.cents >= 0 ? '+' : '' }}{{ facts.cents }}¢</dd></div>
-            </dl>
+            </div>
+            <div class="page-header__actions">
+              <div v-if="analysis.midi_input && recordings.length > 1" class="flex items-center gap-2">
+                <span class="text-text-2">原曲</span>
+                <RSelect v-model="recording" class="max-w-56" :options="recordings" :disabled="arranging" label="关联原曲" size="sm" align="end" />
+              </div>
+              <LyricsMenu v-if="!analysis.midi_input" :job-id="selected" :has-lyrics="!!analysis.has_lyrics" @changed="lyricsChanged" />
+              <DownloadMenu :job-id="selected" :downloads="downloads" />
+              <RButton
+                v-tooltip="'编排修正、主旋律与吉他谱'"
+                size="sm"
+                :icon="arranging ? 'spinner' : 'i-jannchie-sliders'"
+                :pressed="inspecting"
+                @click="inspecting = !inspecting"
+              >
+                编排<span v-if="tweaked && !inspecting" class="dot dot--info" role="img" aria-label="改过" />
+              </RButton>
+            </div>
           </header>
           <div class="page-toolbar">
-            <Segmented v-model="view" :options="VIEWS" label="视图" />
-            <Segmented
-              v-if="view === 'chords'"
-              v-model="chordMode"
-              :options="CHORD_MODES"
-              label="和弦显示"
-              small
-            />
-            <div class="ml-auto flex items-center gap-2">
-              <FixBar :opts="opts" :busy="arranging" :detail-available="analysis.detail_available !== false" @change="rearrange" />
-              <DownloadMenu :job-id="selected" :downloads="downloads" />
+            <RSegmented v-model="view" :options="VIEWS" label="视图" size="sm" />
+            <span class="toolbar-sep" aria-hidden="true" />
+            <div id="view-tools" class="min-w-0 flex flex-1 items-center gap-2">
+              <RSegmented v-if="view === 'chords'" v-model="chordMode" :options="CHORD_MODES" label="和弦显示" size="sm" />
             </div>
           </div>
         </div>
 
         <div class="page-body">
-          <ScoreView v-if="view === 'score'" :analysis="analysis" />
+          <ScoreView v-if="view === 'score'" :analysis="analysis" :busy="arranging"
+            :pins="job?.options?.string_overrides === undefined ? undefined : opts.string_overrides" @change="rearrange" />
           <ChordChart v-else-if="view === 'chords'" :analysis="analysis" :chord-mode="chordMode" />
           <PianoRoll v-else :analysis="analysis" :parts="parts" @edit="editPart" @reset="resetPart" />
         </div>
       </div>
 
-      <Transition name="fade">
-        <button v-if="error" type="button" class="toast popover" @click="error = ''">
-          <span class="i-jannchie-alert-circle text-danger" aria-hidden="true" />{{ error }}
-        </button>
-      </Transition>
+      <div v-else class="page">
+        <header class="page-header md:hidden">
+          <RButton class="shell__menu" icon="i-jannchie-menu" label="曲库" size="sm" @click="sidebar.show()" />
+        </header>
+        <div v-if="!selected" class="empty-state flex-1">
+          <span class="empty-icon"><span class="i-jannchie-file-music" aria-hidden="true" /></span>
+          <p class="empty-title">拖入一首歌</p>
+          <p class="empty-text">mp3 / m4a / wav / flac / mid / gp / gp3 / gp4 / gp5 / gpx / Guitar Pro 导出的 pdf</p>
+          <RButton variant="primary" icon="i-jannchie-upload" :loading="uploading" @click="pick">添加音频、MIDI 或吉他谱</RButton>
+        </div>
+        <div v-else-if="job?.state === 'error'" class="empty-state flex-1">
+          <span class="empty-icon empty-icon--danger"><span class="i-jannchie-alert-triangle" aria-hidden="true" /></span>
+          <p class="empty-title">{{ job.title }}</p>
+          <p class="empty-text">处理失败：{{ job.stage }}</p>
+        </div>
+        <div v-else-if="job && job.state !== 'done'" class="empty-state flex-1">
+          <p class="empty-title">{{ job.title }}</p>
+          <p class="empty-text">{{ job.stage }}</p>
+          <div class="w-[min(20rem,70vw)]">
+            <div class="progress" role="progressbar" :aria-label="job.stage" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="percent">
+              <span class="progress__fill" :style="{ width: `${percent}%` }" />
+            </div>
+          </div>
+          <p class="empty-text num">{{ percent }}%</p>
+        </div>
+      </div>
     </main>
 
-    <Transport class="shell__deck" :analysis="analysis" />
+    <aside v-if="roomy && inspector && analysis && selected" class="side-pane w-76" aria-label="编排">
+      <header class="side-pane__head">
+        <h2 class="side-pane__title">编排</h2>
+        <RButton icon="i-jannchie-panel-right-close" label="收起" size="sm" @click="inspector = false" />
+      </header>
+      <div class="side-pane__body">
+        <Inspector :key="selected" :analysis="analysis" :parts="parts" :opts="opts" :busy="arranging" @change="rearrange" @lead="makeLead" />
+      </div>
+    </aside>
 
-    <div v-if="dragging" class="veil"><span>松手开始扒谱</span></div>
+    <footer v-if="openingScore" class="shell__bottom bottom-wait" />
+    <Transport v-else-if="!gp" class="shell__bottom" :analysis="analysis" />
   </div>
+
+  <RDialog v-if="!roomy && analysis && selected" v-model:open="drawer" title="编排" close-label="关闭" placement="right" size="sm">
+    <Inspector :key="selected" :analysis="analysis" :parts="parts" :opts="opts" :busy="arranging" @change="rearrange" @lead="makeLead" />
+  </RDialog>
+
+  <input ref="inputEl" type="file" accept="audio/*,.m4a,.mid,.midi,.gp,.gp3,.gp4,.gp5,.gpx,.pdf" hidden @change="onPick" />
+  <div v-if="dragging" class="veil"><span>松手打开</span></div>
+
+  <RToastHost />
+  <RMenuHost />
+  <RConfirmHost confirm-label="确定" cancel-label="取消" />
 </template>
 
 <style scoped>
-/* 底色是侧栏和播放条的；页面是嵌在里面浅一档的面板 */
-.shell {
-  display: grid;
-  grid-template:
-    'side main' minmax(0, 1fr)
-    'deck deck' auto / var(--sidebar-w) minmax(0, 1fr);
-  height: 100dvh;
-  overflow: hidden;
+/* 和谱面的播放栏一样高 */
+.bottom-wait {
+  min-height: 4.5rem;
 }
 
-.shell__side {
-  grid-area: side;
+.toolbar-sep {
+  width: 1px;
+  height: 1rem;
+  background: var(--line);
 }
 
-.shell__main {
-  grid-area: main;
-  position: relative;
-  min-width: 0;
-  overflow-y: auto;
-  margin: 0.5rem 0.5rem 0 0;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-}
-
-.shell__deck {
-  grid-area: deck;
-}
-
+/* 标题下一行小字：G 大调 · ♩ = 120 · 4/4 · 118 小节 · +4¢ */
 .facts {
   display: flex;
-  gap: 1.5rem;
+  flex-wrap: wrap;
   margin: 0;
-}
-
-.facts div {
-  display: flex;
-  align-items: baseline;
-  gap: 0.375rem;
-}
-
-.facts dt {
   font-size: 0.75rem;
   color: var(--text-3);
 }
 
+.facts div {
+  display: flex;
+}
+
+.facts div + div::before {
+  margin: 0 0.5rem;
+  content: '·';
+}
+
 .facts dd {
   margin: 0;
-  font-size: 0.875rem;
-  font-weight: 500;
-}
-
-.page-body {
-  padding-top: 0.5rem;
-}
-
-.meter {
-  width: min(20rem, 70vw);
-  height: 4px;
-  overflow: hidden;
-  border-radius: var(--radius-full);
-  background: var(--groove);
-}
-
-.meter span {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: var(--text);
-  transition: width 0.4s var(--ease);
-}
-
-.toast {
-  position: sticky;
-  bottom: 1rem;
-  left: 100%;
-  z-index: 20;
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  max-width: 28rem;
-  margin: 0 1rem 0 auto;
-  padding: 0.625rem 0.875rem;
-  color: var(--text);
-  font-size: 0.8125rem;
-  text-align: left;
-  cursor: pointer;
+  white-space: nowrap;
 }
 
 .veil {
   position: fixed;
   inset: 0;
-  z-index: 50;
+  z-index: var(--z-overlay);
   display: grid;
   place-items: center;
   background: var(--scrim);
@@ -429,34 +517,13 @@ const pick = () => inputEl.value?.click()
   padding: 1rem 1.5rem;
   border-radius: var(--radius-lg);
   background: var(--pop);
-  font-size: 1.125rem;
   font-weight: 500;
 }
 
+/* 窄屏上页头折成好几行，粘在顶上会占掉大半个面板，谱面只剩一条缝 */
 @media (max-width: 860px) {
-  .shell {
-    grid-template:
-      'side' auto
-      'main' minmax(0, 1fr)
-      'deck' auto / minmax(0, 1fr);
-  }
-
-  .shell__side {
-    max-height: 30vh;
-  }
-
-  .shell__main {
-    margin: 0 0.5rem;
-  }
-
-  /* 窄屏上页头折成好几行，粘在顶上会占掉大半个面板，谱面只剩一条缝 */
   .page-top {
     position: static;
-  }
-
-  .facts {
-    flex-wrap: wrap;
-    gap: 0.25rem 1rem;
   }
 }
 </style>

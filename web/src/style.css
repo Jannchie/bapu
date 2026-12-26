@@ -1,6 +1,6 @@
 /*
- * 本地这一层。token、字体、元素默认样式都在 harl-ui 的 tokens.css；深浅色由 <html data-scheme> 决定。
- * 这里只有谱面要用的几样：当前小节的高亮色、各声部的颜色。
+ * 本地这一层。token、元素默认样式和组件类都在 @roku-ui/vue；深浅色由 <html data-scheme> 决定。
+ * 这里只有谱面要用的几样：当前小节的高亮色、各声部的颜色、谱纸。
  */
 
 :root {
@@ -17,95 +17,52 @@
   --part-piano: var(--chart-3);
   --part-drums: var(--chart-4);
   --part-other: var(--chart-other);
+
+  /* 谱纸：夜间是深色的纸。alphaTab 的墨色见 score-look.ts 的 INK */
+  --paper: #242428;
+  --paper-ink: #e9e9ec;
 }
 
-html,
-body,
-#app {
-  height: 100%;
-  margin: 0;
+:root[data-scheme='light'] {
+  --paper: #fff;
+  --paper-ink: #111;
 }
 
-button {
-  font: inherit;
-  color: inherit;
+/*
+ * 谱纸（ScoreView、GpView）：一张 A4，宽高比 210:297，谱短也至少有一页高。放得下时按比例放大，
+ * 最多 1.35 倍（score-look.ts 的 MAX_ZOOM）；窄屏上跟着变窄。
+ */
+.score-paper-host {
+  container-type: inline-size;
 }
 
-a {
-  color: inherit;
-  text-decoration: none;
+.score-paper {
+  /* alphaTab 的光标带很高的 z-index，关在自己的层里，滚动时不盖住顶部工具栏 */
+  position: relative;
+  z-index: 0;
+  width: min(100%, 283.5mm);
+  min-height: calc(min(100cqw, 283.5mm) * 297 / 210);
+  /* 底下留白：纸里最后一行谱和纸边之间（alphaTab 自己只留一点），纸和页面底边之间 */
+  padding-bottom: 2rem;
+  margin: 0.25rem auto 3rem;
+  overflow: hidden;
+  color: var(--paper-ink);
+  /* 点音符是跳转，拖过去不要选中谱面上的字 */
+  user-select: none;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 2px;
 }
 
-code,
-kbd,
-.font-mono {
-  font-family: var(--font-mono);
-}
-
-.num {
-  font-variant-numeric: tabular-nums;
-}
-
-*::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
-}
-
-*::-webkit-scrollbar-thumb {
-  background: var(--line-2);
-  border: 3px solid transparent;
-  background-clip: content-box;
-  border-radius: 999px;
-}
-
-/* 混音器、预设里的音量条 */
-.range {
-  --range-fill: var(--text-2);
-
-  -webkit-appearance: none;
-  appearance: none;
-  height: 4px;
-  margin: 0;
-  border-radius: var(--radius-full);
-  background: linear-gradient(to right, var(--range-fill) var(--pct, 0%), var(--groove) var(--pct, 0%));
-  outline: none;
+.score-paper .at-surface {
   cursor: pointer;
 }
 
-.range:hover,
-.range:focus-visible {
-  --range-fill: var(--text);
+/* 光标跟谱面其他视图同一个蓝 */
+.score-paper .at-cursor-bar {
+  background: var(--now-soft);
 }
 
-.range::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  background: var(--text);
-  opacity: 0;
-}
-
-.range:hover::-webkit-slider-thumb,
-.range:focus-visible::-webkit-slider-thumb {
-  opacity: 1;
-}
-
-.range::-moz-range-thumb {
-  width: 12px;
-  height: 12px;
-  border: none;
-  border-radius: 50%;
-  background: var(--text);
-}
-
-.fade-enter-active,
-.fade-leave-active {
-  transition: opacity 150ms ease;
-}
-
-.fade-enter-from,
-.fade-leave-to {
-  opacity: 0;
+.score-paper .at-cursor-beat {
+  background: var(--now);
 }

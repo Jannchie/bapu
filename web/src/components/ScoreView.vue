@@ -1,45 +1,35 @@
 <script setup lang="ts">
 import * as alphaTab from '@coderline/alphatab'
 import bravuraUrl from '@coderline/alphatab/font/Bravura.woff2?url'
-import { scheme } from 'harl-ui/scheme'
+import { RButton } from '@roku-ui/vue'
+import { scheme } from '../scheme'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import type { Analysis } from '../api'
-import { now } from '../clock'
+import type { Analysis, JobOptions } from '../api'
+import { barAt, now } from '../clock'
 import { engine } from '../engine'
+import { A4_WIDTH, colors, DEFAULT_FORMS, FORMS, fonts, INK, paper, recolor, rhythmElsewhere, rhythmMode, saveGp, showForms, sizing, toggle, type Form } from '../score-look'
 import { glide, scrollParent, stopGlide } from '../scroll'
 
 type Handler = alphaTab.ToNextBeatAnimatingCursorHandler
-type BeatBounds = alphaTab.rendering.BeatBounds
 type MasterBarBounds = alphaTab.rendering.MasterBarBounds
 
 /**
- * alphaTab 默认的光标动画：下一拍换行时，光标动到这一拍 realBounds 的右端。
- * 简谱里行尾是休止（0）时这个右端在起点左边，光标会往回滑。这里改成不往回走：动到小节末尾。
- *
- * 播放中 alphaTab 每拍调一次 transitionBeatCursor（CSS 过渡挪到下一拍）；暂停时每次位置变化调 placeBeatCursor，
- * 位置是它在这一拍里按同一个右端插值出来的，所以两条路都要改。
+ * 光标按时间走，不用 alphaTab 的逐拍过渡动画：每帧按引擎时间摆（moveCursor），
+ * 从一个音的起点走到下一个音的起点（cursorPath），音响起那一刻正好在音符上，跨小节连续不跳。
+ * Follow the engraved positions even when accidentals or fret numbers need extra space.
+ * alphaTab 每拍调一次 place / transitionBeatCursor，这里只记下光标元素，再按当前时间摆一次。
  */
-class ForwardCursorHandler extends alphaTab.ToNextBeatAnimatingCursorHandler {
+class TimeCursorHandler extends alphaTab.ToNextBeatAnimatingCursorHandler {
   /** 光标进了另一个小节（播放走到、拖动、点音符） */
   onBar?: (bar: MasterBarBounds) => void
   /** 当前小节的高亮换了位置；sameRow 为真时是同一行里挪过去，可以滑 */
   onBarMove?: (sameRow: boolean) => void
-  /** 位置不连续（拖进度、跳小节）之后置真：下一次过渡先把光标摆到位，不从旧位置滑过去 */
-  snap = false
+  /** 拿到了（或换了）光标元素：按当前时间摆一次 */
+  onBeatCursor?: () => void
+  beatCursor: Parameters<Handler['placeBeatCursor']>[0] | null = null
 
   private bar = -1
   private row = Number.NaN
-  /** 每摆一次、每开始一次过渡加一：排在下一帧的过渡发现后面又有新的，就作废 */
-  private seq = 0
-
-  /** 行尾那一拍里被 alphaTab 往回插值的位置，换成朝小节末尾走 */
-  private forward(bounds: BeatBounds, x: number): number {
-    const from = bounds.onNotesX
-    const back = bounds.realBounds.x + bounds.realBounds.w
-    if (x >= from || back >= from) return x
-    const bar = bounds.barBounds.masterBarBounds.visualBounds
-    return from + (bar.x + bar.w - from) * Math.min(1, (from - x) / (from - back))
-  }
 
   override placeBarCursor(...[cursor, bounds]: Parameters<Handler['placeBarCursor']>) {
     const bar = bounds.barBounds.masterBarBounds
@@ -52,28 +42,13 @@ class ForwardCursorHandler extends alphaTab.ToNextBeatAnimatingCursorHandler {
     }
   }
 
-  override placeBeatCursor(...[cursor, bounds, startX]: Parameters<Handler['placeBeatCursor']>) {
-    this.seq++
-    this.snap = false
-    super.placeBeatCursor(cursor, bounds, this.forward(bounds, startX))
+  override placeBeatCursor(...[cursor]: Parameters<Handler['placeBeatCursor']>) {
+    this.beatCursor = cursor
+    this.onBeatCursor?.()
   }
 
-  override transitionBeatCursor(...[cursor, bounds, startX, nextX, duration, mode]: Parameters<Handler['transitionBeatCursor']>) {
-    startX = this.forward(bounds, startX)
-    if (nextX < startX) {
-      const bar = bounds.barBounds.masterBarBounds.visualBounds
-      nextX = Math.max(startX, bar.x + bar.w)
-    }
-    if (!this.snap) {
-      this.seq++
-      return super.transitionBeatCursor(cursor, bounds, startX, nextX, duration, mode)
-    }
-    // 先摆到位，下一帧再开始过渡：同一帧里摆了又挪，浏览器只看到最后的位置，还是会从旧位置滑过来
-    this.placeBeatCursor(cursor, bounds, startX)
-    const seq = this.seq
-    requestAnimationFrame(() => {
-      if (seq === this.seq) super.transitionBeatCursor(cursor, bounds, startX, nextX, duration, mode)
-    })
+  override transitionBeatCursor(...[cursor]: Parameters<Handler['transitionBeatCursor']>) {
+    this.placeBeatCursor(cursor, undefined as never, 0)
   }
 }
 
@@ -87,16 +62,8 @@ class ForwardCursorHandler extends alphaTab.ToNextBeatAnimatingCursorHandler {
  * 滚动自己管：播放时把当前这一行滚到视口偏上的位置，暂停时只在光标跳到看不见的地方才滚；重新排版后原来看的那一行留在原处。
  */
 
-const props = defineProps<{ analysis: Analysis }>()
-
-alphaTab.Logger.logLevel = alphaTab.LogLevel.None
-
-type Form = 'score' | 'tabs' | 'numbered'
-const FORMS: { value: Form; label: string }[] = [
-  { value: 'score', label: '五线' },
-  { value: 'tabs', label: '六线' },
-  { value: 'numbered', label: '简谱' },
-]
+const props = defineProps<{ analysis: Analysis; pins?: Record<string, number>; busy: boolean }>()
+const emit = defineEmits<{ change: [patch: Partial<JobOptions>] }>()
 
 function stored<T>(key: string, fallback: T[]): T[] {
   try {
@@ -109,7 +76,7 @@ function stored<T>(key: string, fallback: T[]): T[] {
 
 /** 选过的声部 id（轨的短名，后端写的 vocals、bass…），跨歌记住；这首歌没有的也留着 */
 const parts = ref<string[]>(stored('bapu.scoreTracks', ['vocals']))
-const forms = ref<Form[]>(stored<Form>('bapu.scoreForms', ['numbered']))
+const forms = ref<Form[]>(stored<Form>('bapu.scoreForms', DEFAULT_FORMS))
 
 const surface = ref<HTMLDivElement>()
 const api_ = shallowRef<alphaTab.AlphaTabApi | null>(null)
@@ -126,11 +93,37 @@ const shown = computed(() => {
 })
 const anyStringed = computed(() => shown.value.some(t => t.staves[0]?.isStringed))
 
-/** 多选切换，至少留一个 */
-function toggle<T>(list: T[], v: T): T[] {
-  if (!list.includes(v)) return [...list, v]
-  return list.length > 1 ? list.filter(x => x !== v) : list
+const editing = ref(false)
+const selectedNote = ref('')
+const allOccurrences = ref(false)
+const activeNote = computed(() => props.analysis.positions?.find(n => n.id === selectedNote.value))
+const canEdit = computed(() => !!props.pins && !!props.analysis.solo_source && shown.value.some(t => t.shortName === 'solo'))
+const pitchNames = ['C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B']
+
+function toggleEditor() {
+  editing.value = !editing.value
+  selectedNote.value = ''
+  allOccurrences.value = false
+  if (!editing.value) return
+  if (!forms.value.includes('tabs')) forms.value = [...forms.value, 'tabs']
+  if (!props.analysis.positions) emit('change', {})
 }
+
+function pinString(string: number | null) {
+  const active = activeNote.value
+  if (!active || props.busy) return
+  const pins = { ...props.pins }
+  for (const note of props.analysis.positions ?? []) {
+    if (note.id !== active.id && !(allOccurrences.value && note.pitch === active.pitch)) continue
+    if (string === null) delete pins[note.id]
+    else pins[note.id] = string
+  }
+  emit('change', { string_overrides: pins })
+}
+
+watch(canEdit, enabled => {
+  if (!enabled) editing.value = false
+})
 
 /** 只增减点到的那一轨，别的歌记住的选择不动；这首歌至少留一轨 */
 function toggleTrack(id: string) {
@@ -142,49 +135,90 @@ function toggleTrack(id: string) {
   }
 }
 
-function token(name: string): string {
-  return getComputedStyle(document.documentElement).getPropertyValue(name).trim()
-}
+const MIN_PAIR_SCALE = 0.78
+const MIN_PAIR_MARGIN = 16
 
-/** 谱面的颜色，跟着配色的 token 走 */
-function colors() {
-  const ink = token('--text')
-  const faint = token('--text-3')
-  const line = token('--line-3')
-  return {
-    staffLineColor: line,
-    barSeparatorColor: line,
-    barNumberColor: faint,
-    mainGlyphColor: ink,
-    secondaryGlyphColor: faint,
-    scoreInfoColor: ink,
+// Measure unwrapped notation once per arrangement. Lazy layout produces bounds
+// without painting a second copy of the score or touching the playback cursor.
+function measureTabPairs(settings: alphaTab.Settings, s: alphaTab.model.Score, tracks: alphaTab.model.Track[]) {
+  const dense = new Set<number>()
+  for (const track of tracks)
+    for (const staff of track.staves)
+      if (staff.showTablature)
+        for (const bar of staff.bars)
+          if (bar.voices.some(v => v.beats.length >= 12)) dense.add(bar.index)
+  const widths = { single: dense.size ? 540 : 410, pair: 0 }
+  if (dense.size < 2) return widths
+
+  const probe = new alphaTab.Settings()
+  Object.assign(probe.core, settings.core, { enableLazyLoading: true })
+  Object.assign(probe.notation, settings.notation)
+  Object.assign(probe.display, settings.display, {
+    layoutMode: alphaTab.LayoutMode.Horizontal, scale: 1, padding: [0, 0],
+  })
+  const renderer = new alphaTab.rendering.ScoreRenderer(probe)
+  try {
+    renderer.width = A4_WIDTH
+    renderer.renderScore(s, tracks.map(t => t.index))
+    const bars = renderer.boundsLookup?.staffSystems[0]?.bars
+    if (!bars || bars.length < 2) return widths
+    const first = bars[0]
+    const start = (bar: MasterBarBounds) => bar.bars[0]?.beats[0]?.onNotesX ?? bar.visualBounds.x
+    // The first measure already includes the clef and time signature. Remove
+    // the ordinary note inset when estimating the start of subsequent lines.
+    const inset = start(bars[1]) - bars[1].visualBounds.x
+    const header = Math.max(0, start(first) - inset)
+    const pairs: number[] = []
+    for (let i = 1; i < bars.length; i++) {
+      const left = bars[i - 1]
+      const right = bars[i]
+      if (!dense.has(left.index) || !dense.has(right.index)) continue
+      const prefix = i === 1 ? first.visualBounds.x : header
+      pairs.push(prefix + left.visualBounds.w + right.visualBounds.w)
+    }
+    // An exceptionally wide passage in a long score can still wrap independently.
+    if (!pairs.length) return widths
+    pairs.sort((a, b) => a - b)
+    widths.pair = Math.ceil(pairs[Math.floor(pairs.length * 0.9)]) + 2
+    return widths
+  } finally {
+    renderer.destroy()
   }
 }
 
-/**
- * 谱面上的字用界面的正文字体。alphaTab 默认和弦名、声部名是 12px 斜体 Georgia（中文声部名落到衬线回退字体上），
- * 数字是 Arial；和弦名是扒谱最常看的东西，加粗放大一号。
- */
-function fonts() {
-  const sans = token('--font-sans')
-  const E = alphaTab.NotationElement
-  return {
-    elementFonts: new Map([
-      [E.EffectChordNames, `bold 13px ${sans}`],
-      [E.TrackNames, `13px ${sans}`],
-      [E.BarNumber, `11px ${sans}`],
-    ]),
-    numberedNotationFont: `16px ${sans}`,
-    tablatureFont: `13px ${sans}`,
-  }
-}
+let tabWidths = { single: 410, pair: 0 }
 
-/** 缩放和四周留白跟着谱面宽度走：窄屏上默认的 35px 留白和 0.95 的缩放一行只放得下一个小节 */
-function fit(display: alphaTab.DisplaySettings, width: number): boolean {
-  const [scale, padX, padY] = width < 520 ? [0.8, 10, 8] : width < 820 ? [0.88, 16, 10] : [0.95, 20, 12]
-  if (display.scale === scale && display.padding[0] === padX) return false
+function fit(settings: alphaTab.Settings, width: number, measure = false): boolean {
+  if (width <= 0) return false
+  const display = settings.display
+  const [zoom, padX, padY] = sizing(width)
+  const sheet = score.value?.stylesheet
+  const orientation = alphaTab.model.TrackNameOrientation
+  const direction = width < 720 ? orientation.Vertical : orientation.Horizontal
+  const rotate = sheet && sheet.firstSystemTrackNameOrientation !== direction
+  if (rotate) {
+    sheet.firstSystemTrackNameOrientation = direction
+    sheet.otherSystemsTrackNameOrientation = direction
+  }
+  if ((measure || rotate) && score.value)
+    tabWidths = measureTabPairs(settings, score.value, shown.value)
+
+  // Spend margin space before shrinking the type. Below the legibility
+  // threshold, leave wrapping entirely to the native page layout.
+  const { single: minRoom, pair: pairWidth } = tabWidths
+  let scale = Math.min(zoom, Math.max(0.5, (width - 2 * padX) / minRoom))
+  let margin = padX
+  if (pairWidth > 0 && width - 2 * padX < pairWidth * scale) {
+    const candidate = Math.min(scale, (width - 2 * MIN_PAIR_MARGIN) / pairWidth)
+    if (candidate >= MIN_PAIR_SCALE) {
+      // Keep the zoom steps consistent with the rest of the page.
+      scale = Math.max(MIN_PAIR_SCALE, Math.floor(candidate * 20) / 20)
+      margin = Math.min(padX, Math.max(MIN_PAIR_MARGIN, Math.floor((width - pairWidth * scale) / 2)))
+    }
+  }
+  if (!rotate && display.scale === scale && display.padding[0] === margin && display.padding[1] === padY) return false
   display.scale = scale
-  display.padding = [padX, padY]
+  display.padding = [margin, padY]
   return true
 }
 
@@ -212,7 +246,7 @@ function applySync(s: alphaTab.model.Score) {
 function applyStylesheet(s: alphaTab.model.Score) {
   const m = alphaTab.model
   const sheet = s.stylesheet
-  // 单声部不标名字，上面的按钮已经说了是哪一轨；多声部每一行都标，中文全名横着写（默认是竖排的英文短名，只标第一行）
+  // Keep full labels on every system. Narrow pages rotate them in fit().
   sheet.singleTrackTrackNamePolicy = m.TrackNamePolicy.Hidden
   sheet.multiTrackTrackNamePolicy = m.TrackNamePolicy.AllSystems
   sheet.firstSystemTrackNameMode = m.TrackNameMode.FullName
@@ -243,20 +277,15 @@ function showChords(track: alphaTab.model.Track, on: boolean) {
 }
 
 function applyLayout(s: alphaTab.model.Score) {
-  const f = new Set(forms.value)
+  s.stylesheet.tabConfig.rests = { isVisible: !rhythmElsewhere(forms.value), staffPlacement: 1 }
   const top = shown.value[0]
-  // 声部名默认跟小节线一个颜色，当字看太淡
-  const label = alphaTab.model.Color.fromJson(token('--text-2'))
+  // 声部名默认跟小节线一个颜色
+  const label = alphaTab.model.Color.fromJson(INK[paper()].label)
   for (const track of s.tracks) {
     track.style ??= new alphaTab.model.TrackStyle()
     track.style.colors.set(alphaTab.model.TrackSubElement.TrackName, label)
     showChords(track, track === top || !shown.value.includes(track))
-    for (const staff of track.staves) {
-      staff.showTablature = staff.isStringed && f.has('tabs')
-      staff.showNumbered = f.has('numbered')
-      staff.showStandardNotation = f.has('score') || (!staff.showTablature && !staff.showNumbered)
-      staff.showSlash = false
-    }
+    for (const staff of track.staves) showForms(staff, forms.value)
   }
 }
 
@@ -269,7 +298,11 @@ function render() {
   // 一行里不止一条谱表时，行和行之间多空一些，和行内谱表的间距拉开
   const stacked = shown.value.length > 1 || shown.value.some(t => t.staves.some(st => +st.showStandardNotation + +st.showTablature + +st.showNumbered > 1))
   const gap = stacked ? 30 : 10
-  const changed = fit(display, surface.value.clientWidth) || display.systemPaddingBottom !== gap
+  const rhythm = rhythmMode(forms.value)
+  const notation = a.settings.notation
+  const rhythmChanged = notation.rhythmMode !== rhythm
+  notation.rhythmMode = rhythm
+  const changed = fit(a.settings, surface.value.clientWidth, true) || display.systemPaddingBottom !== gap || rhythmChanged
   display.systemPaddingBottom = gap
   if (changed) a.updateSettings()
   saveAnchor()
@@ -293,15 +326,64 @@ function output(): alphaTab.synth.IExternalMediaSynthOutput | null {
   return o && 'updatePosition' in o ? o : null
 }
 
-const cursor = new ForwardCursorHandler()
+const cursor = new TimeCursorHandler()
 
-let pushed = Number.NaN
 function push() {
-  const t = engine.time()
-  // 位置不连续（拖进度、跳小节）：光标直接到新位置，不从旧位置滑过去
-  if (Math.abs(t - pushed) > 0.25) cursor.snap = true
-  pushed = t
+  // 停在第一小节之前（曲首的空白）时按第一小节算：那里没有拍子，alphaTab 重新排版后不会更新小节高亮
+  const t = engine.state.playing ? engine.time() : Math.max(engine.time(), props.analysis.bars[0]?.time ?? 0)
   output()?.updatePosition(t * 1000)
+  moveCursor()
+}
+
+/**
+ * 小节 mb 里光标经过的点：[小节内的拍位置 0–1, x]。每个音的起点各一个（各声部、各谱表的拍合在一起），
+ * 最后一个是下一小节第一个音（行尾小节取小节线再往右、和开头同样远）。
+ * 光标在点之间按时间插值：每个音响起那一刻正好在音符上，和高亮对齐；跨小节连续不跳
+ */
+const cursorPaths = new WeakMap<alphaTab.rendering.BoundsLookup, Map<number, [number, number][]>>()
+function cursorPath(lookup: alphaTab.rendering.BoundsLookup, mb: MasterBarBounds): [number, number][] {
+  let byBar = cursorPaths.get(lookup)
+  if (!byBar) cursorPaths.set(lookup, (byBar = new Map()))
+  let path = byBar.get(mb.index)
+  if (path) return path
+  const v = mb.visualBounds
+  const first = (o: MasterBarBounds) => o.bars[0]?.beats[0]?.onNotesX ?? o.visualBounds.x
+  const ticks = api_.value?.score?.masterBars[mb.index]?.calculateDuration() || 1
+  const at = new Map<number, number>()
+  for (const bar of mb.bars) {
+    for (const b of bar.beats) {
+      const pos = b.beat.playbackStart / ticks
+      if (pos < 1 && !at.has(pos)) at.set(pos, b.onNotesX)
+    }
+  }
+  if (!at.has(0)) at.set(0, first(mb))
+  const next = lookup.findMasterBarByIndex(mb.index + 1)
+  at.set(1, next && next.visualBounds.y === v.y ? first(next) : v.x + v.w + (first(mb) - v.x))
+  path = [...at].sort((p, q) => p[0] - q[0])
+  byBar.set(mb.index, path)
+  return path
+}
+
+/** 按引擎时间摆光标：小节的起止时间（alphaTab 的同步点）换成小节内的拍位置，再在 cursorPath 上插值 */
+function moveCursor() {
+  const c = cursor.beatCursor
+  const lookup = api_.value?.boundsLookup
+  const bars = props.analysis.bars
+  if (!c || !lookup || !bars.length) return
+  const t = engine.time()
+  const i = Math.max(0, barAt(bars, t))
+  const mb = lookup.findMasterBarByIndex(i)
+  if (!mb) return
+  const end = bars[i + 1]?.time ?? props.analysis.duration
+  const pos = Math.min(1, Math.max(0, (t - bars[i].time) / (end - bars[i].time || 1)))
+  const path = cursorPath(lookup, mb)
+  let k = 1
+  while (k < path.length - 1 && path[k][0] <= pos) k++
+  const [p0, x0] = path[k - 1]
+  const [p1, x1] = path[k]
+  const x = x0 + ((pos - p0) / (p1 - p0 || 1)) * (x1 - x0)
+  c.transitionToX(0, x)
+  c.setBounds(x, mb.visualBounds.y, 1, mb.visualBounds.h)
 }
 
 /**
@@ -435,10 +517,18 @@ function afterPaint(): Promise<void> {
   })
 }
 
+function notationElements() {
+  const E = alphaTab.NotationElement
+  return new Map([
+    // 力度是 alphaTab 自己补的默认值，分析里没有；调弦永远是标准调弦
+    [E.EffectDynamics, false],
+    [E.GuitarTuning, false],
+  ])
+}
+
 /** 建 alphaTab 实例，整个组件只建一次；之后换谱走 load()，换配色改设置 */
 function mount() {
   if (!surface.value) return
-  const E = alphaTab.NotationElement
   const a = new alphaTab.AlphaTabApi(surface.value, {
     core: {
       useWorkers: false,
@@ -446,20 +536,15 @@ function mount() {
       smuflFontSources: new Map([[alphaTab.FontFileFormat.Woff2, bravuraUrl]]),
     },
     display: {
+      // Let alphaTab wrap measured bars before it compresses individual glyphs.
       layoutMode: alphaTab.LayoutMode.Page,
-      scale: 0.95,
-      padding: [20, 12],
-      resources: { ...colors(), ...fonts() },
+      spacingRatio: 2,
+      // At a 2:1 spacing ratio the default force makes even empty measures fill a line.
+      stretchForce: 0.2,
+      staffPaddingLeft: 0,
+      resources: { ...colors(paper()), ...fonts() },
     },
-    notation: {
-      elements: new Map([
-        [E.ScoreTitle, false],
-        // 速度在页头写着；力度是 alphaTab 自己补的默认值，分析里没有；调弦永远是标准调弦
-        [E.EffectTempo, false],
-        [E.EffectDynamics, false],
-        [E.GuitarTuning, false],
-      ]),
-    },
+    notation: { elements: notationElements() },
     player: {
       enablePlayer: true,
       playerMode: alphaTab.PlayerMode.EnabledExternalMedia,
@@ -474,6 +559,7 @@ function mount() {
     },
   } as never)
   cursor.onBar = follow
+  cursor.onBeatCursor = moveCursor
   // class 归 Vue 管，这里用属性
   cursor.onBarMove = sameRow => surface.value?.toggleAttribute('data-sliding', sameRow)
   a.customCursorHandler = cursor
@@ -482,9 +568,10 @@ function mount() {
   // 窗口宽度变了，alphaTab 自己会重排；先按新宽度定缩放和留白。
   // 它接下来做的是只挪小节的快速重排，留白用的还是上次完整排版时算好的，所以档位变了要先完整排一遍
   a.resize.on(e => {
-    if (!fit(a.settings.display, e.newWidth)) return
+    if (!fit(a.settings, e.newWidth)) return
     a.updateSettings()
-    if (a.score) a.render()
+    // Repaint with the updated page margins.
+    if (a.score) requestRender()
   })
   a.renderStarted.on(() => {
     relayout = true
@@ -527,6 +614,16 @@ function mount() {
     })
   })
   a.beatMouseDown.on(beat => {
+    if (editing.value) {
+      const bar = beat.voice.bar
+      if (bar.staff.track.shortName !== 'solo' || props.busy) return
+      const measure = props.analysis.bars[bar.index]
+      if (!measure) return
+      const fraction = beat.playbackStart / bar.masterBar.calculateDuration()
+      const tick = Math.round((measure.start_beat + fraction * measure.beats) * props.analysis.ticks_per_beat)
+      selectedNote.value = props.analysis.positions?.find(n => n.tick <= tick && tick < n.end)?.id ?? ''
+      return
+    }
     seekingFromClick = true
     try {
       a.tickPosition = beat.absolutePlaybackStart
@@ -559,6 +656,10 @@ async function load() {
     const s = alphaTab.importer.ScoreLoader.loadAlphaTex(tex, a.settings)
     applySync(s)
     applyStylesheet(s)
+    if (!editing.value && props.analysis.solo_source && s.tracks.some(t => t.shortName === 'solo')) {
+      parts.value = ['solo']
+      forms.value = ['tabs', 'numbered']
+    }
     score.value = s
     state.value = 'ready'
     // 容器在 ready 之前是隐藏的，等它显示出来再排版（alphaTab 按容器宽度分行）
@@ -576,14 +677,8 @@ function downloadGp() {
   if (!s) return
   // 导出的文件里每一轨都带和弦名，不管现在屏幕上摘掉了哪些
   for (const track of s.tracks) showChords(track, true)
-  const bytes = new alphaTab.exporter.Gp7Exporter().export(s, api_.value?.settings)
+  saveGp(s, api_.value?.settings, props.analysis.title)
   applyLayout(s)
-  const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: 'application/octet-stream' }))
-  const link = document.createElement('a')
-  link.href = url
-  link.download = `${props.analysis.title}.gp`
-  link.click()
-  URL.revokeObjectURL(url)
 }
 
 watch(
@@ -608,6 +703,14 @@ watch(forms, f => {
   localStorage.setItem('bapu.scoreForms', JSON.stringify(f))
   requestRender()
 })
+// 夜间模式换纸：把新颜色写进设置重画，实例和谱都不动
+watch(scheme, () => {
+  const a = api_.value
+  if (!a) return
+  recolor(a.settings)
+  a.updateSettings()
+  requestRender()
+})
 watch(() => props.analysis, (a, old) => {
   if (a.alphatex !== old?.alphatex) return void load()
   // 谱没变、小节时间变了，只更新同步点
@@ -617,18 +720,6 @@ watch(() => props.analysis, (a, old) => {
     push()
   }
 })
-// 配色换了：把新颜色写进设置重画，实例和谱都不动。等一帧，新配色的 token 才生效
-watch(scheme, () =>
-  requestAnimationFrame(() => {
-    const a = api_.value
-    if (!a) return
-    const resources = a.settings.display.resources
-    for (const [key, value] of Object.entries(colors()) as [keyof ReturnType<typeof colors>, string][])
-      resources[key] = alphaTab.model.Color.fromJson(value)!
-    a.updateSettings()
-    requestRender()
-  }),
-)
 
 const SCROLL_INPUTS = ['wheel', 'touchmove', 'pointerdown'] as const
 
@@ -648,14 +739,16 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="score">
-    <div v-if="state === 'ready'" class="score__tools">
+  <div class="score score-paper-host">
+    <!-- 声部、形式放在页面顶上视图切换的那一排（App 的 #view-tools），跟着页头粘在顶上 -->
+    <Teleport v-if="state === 'ready'" to="#view-tools" defer>
+    <div class="score__tools">
       <div class="score__group" role="group" aria-label="声部">
         <button
           v-for="t in tracks"
           :key="t.index"
           type="button"
-          class="chip chip--sm"
+          class="chip"
           :aria-pressed="shown.includes(t)"
           @click="toggleTrack(t.shortName)"
         >
@@ -668,7 +761,7 @@ onBeforeUnmount(() => {
           v-for="f in FORMS"
           :key="f.value"
           type="button"
-          class="chip chip--sm"
+          class="chip"
           :aria-pressed="forms.includes(f.value)"
           :disabled="f.value === 'tabs' && !anyStringed"
           @click="forms = toggle(forms, f.value)"
@@ -676,11 +769,26 @@ onBeforeUnmount(() => {
           {{ f.label }}
         </button>
       </div>
-      <span v-if="rendering" class="i-jannchie-loading-spinner animate-spin ink-soft" aria-label="排版中" />
-      <button type="button" class="btn btn--sm btn--ghost ml-auto" @click="downloadGp">
-        <span class="i-jannchie-download" aria-hidden="true" />下载 .gp
+      <button v-if="canEdit" type="button" class="chip" :aria-pressed="editing" :disabled="busy" @click="toggleEditor">
+        {{ editing ? '完成指法' : '编辑指法' }}
       </button>
+      <span v-if="rendering" class="spinner text-text-3" role="status" aria-label="排版中" />
+      <RButton class="ml-auto" size="sm" variant="ghost" icon="i-jannchie-download" label="下载 Guitar Pro 文件" @click="downloadGp">.gp</RButton>
+      <div v-if="editing" class="score__positions" role="group" aria-label="选择吉他弦品">
+        <template v-if="activeNote">
+          <strong>{{ pitchNames[activeNote.pitch % 12] }}{{ Math.floor(activeNote.pitch / 12) - 1 }}</strong>
+          <button v-for="(fret, string) in activeNote.choices" :key="string" class="chip" type="button"
+            :disabled="busy" :aria-pressed="activeNote.fixed && activeNote.string === Number(string)"
+            @click="pinString(Number(string))">{{ string }} 弦 {{ fret }} 品</button>
+          <button type="button" class="chip" :aria-pressed="!activeNote.fixed" :disabled="busy" @click="pinString(null)">
+            自动{{ activeNote.fixed ? '' : ` · ${activeNote.string} 弦 ${activeNote.fret} 品` }}
+          </button>
+          <label><input v-model="allOccurrences" type="checkbox" :disabled="busy" /> 同步整轨同音高</label>
+        </template>
+        <span v-else>{{ busy ? '正在编排…' : '点选主音吉他谱上的音符，再选择弦和品。选择后自动保存。' }}</span>
+      </div>
     </div>
+    </Teleport>
 
     <div v-if="state === 'empty'" class="empty-state">
       <span class="empty-icon"><span class="i-jannchie-file-music" aria-hidden="true" /></span>
@@ -692,20 +800,30 @@ onBeforeUnmount(() => {
       <pre class="empty-text score__err">{{ message }}</pre>
     </div>
     <div v-else-if="state === 'loading'" class="empty-state">
-      <span class="i-jannchie-loading-spinner animate-spin ink-soft" aria-label="载入中" />
+      <span class="spinner text-text-3" role="status" aria-label="载入中" />
     </div>
 
-    <div ref="surface" class="score__surface" :class="{ 'is-hidden': state !== 'ready' }" />
+    <div ref="surface" class="score__surface score-paper" :class="{ 'is-hidden': state !== 'ready' }" />
   </div>
 </template>
 
 <style scoped>
+.score__positions {
+  flex-basis: 100%;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  font-size: 0.8125rem;
+}
+
 .score__tools {
   display: flex;
+  flex: 1;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
-  padding-bottom: 0.5rem;
+  min-width: 0;
 }
 
 .score__group {
@@ -720,14 +838,6 @@ onBeforeUnmount(() => {
   background: var(--line);
 }
 
-/* alphaTab 的光标带很高的 z-index，关在自己的层里，滚动时不盖住顶部工具栏 */
-.score__surface {
-  position: relative;
-  z-index: 0;
-  /* 点音符是跳转，拖过去不要选中谱面上的字 */
-  user-select: none;
-}
-
 .score__surface.is-hidden {
   display: none;
 }
@@ -740,18 +850,9 @@ onBeforeUnmount(() => {
   text-align: left;
 }
 
-/* alphaTab 的光标与高亮，跟谱面其他视图同一个蓝 */
-.score :deep(.at-cursor-bar) {
-  background: var(--now-soft);
-}
-
 /* 同一行里换小节，高亮滑过去；换行、重新排版时直接到位（ForwardCursorHandler.onBarMove） */
 .score__surface[data-sliding] :deep(.at-cursor-bar) {
   transition: transform var(--duration-base) var(--ease);
-}
-
-.score :deep(.at-cursor-beat) {
-  background: var(--now);
 }
 
 /* 正在响的音符。播放中才有（syncPlayer） */
@@ -764,9 +865,5 @@ onBeforeUnmount(() => {
   .score__surface[data-sliding] :deep(.at-cursor-bar) {
     transition: none;
   }
-}
-
-.score :deep(.at-surface) {
-  cursor: pointer;
 }
 </style>

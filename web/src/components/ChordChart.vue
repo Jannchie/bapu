@@ -39,7 +39,7 @@ watch(current, i => {
       :class="{ current: c.index === current }"
       @click="engine.seek(c.time)"
     >
-      <span class="num tabular-nums">{{ c.number }}<em v-if="c.irregular"> {{ c.beats }}/4</em></span>
+      <span class="bar num">{{ c.number }}<em v-if="c.irregular"> {{ c.beats }}/4</em></span>
       <span class="slots">
         <span v-if="!c.chords.length" class="repeat">%</span>
         <span
@@ -93,14 +93,14 @@ watch(current, i => {
 .cell.current .chord b {
   color: var(--now);
 }
-.num {
+.bar {
   position: absolute;
   left: 0.5rem;
   top: 0.375rem;
   font-size: 0.6875rem;
   color: var(--text-3);
 }
-.num em {
+.bar em {
   font-style: normal;
   color: var(--warning);
 }
@@ -118,7 +118,7 @@ watch(current, i => {
 }
 .chord b {
   font-size: 1.0625rem;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text);
 }
 .chord i {

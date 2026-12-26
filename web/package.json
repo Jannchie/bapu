@@ -10,11 +10,13 @@
   },
   "dependencies": {
     "@coderline/alphatab": "^1.9.0",
-    "harl-ui": "file:../../harl/ui",
+    "@roku-ui/vue": "1.0.0-alpha.20",
+    "signalsmith-stretch": "1.3.2",
     "smplr": "^1.1.0",
     "vue": "^3.5.42"
   },
   "devDependencies": {
+    "@jannchie/iconify-json": "^0.22.0",
     "@types/node": "^24.13.3",
     "@vitejs/plugin-vue": "^6.0.8",
     "@vue/tsconfig": "^0.9.1",
