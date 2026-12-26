@@ -31,6 +31,7 @@ class Track:
     tuning: tuple[int, ...] | None  # None：不是弦乐器
     clef: str  # alphaTex 谱号：G2 高音、F4 低音
     triplets: Set[int] = frozenset()  # 用三连音网格的拍（全曲拍序号，和 events 的 tick 同一个原点）；单音声部才有
+    lyrics: dict[int, str] = dataclasses.field(default_factory=dict)  # 歌词：事件起始 tick → 字（score.line_lyrics）
 
 
 Event = score.Event[tab.TabEvent]  # 排进小节的一段：value 是它所属的 TabEvent（音高、指法从那里取），None 为休止
@@ -57,7 +58,7 @@ def _split_at(events: list[Event], points: list[int], bar: score.Bar, triplets: 
             out.append(ev)
             continue
         bounds = [ev.start, *cuts, ev.start + ev.dur]
-        pieces = [(a, d) for s, e in zip(bounds, bounds[1:]) for a, d in _pieces(s, e - s, bar, triplets)]
+        pieces = [(a, d) for s, e in zip(bounds, bounds[1:]) for a, d in _pieces(s, e - s, bar, triplets, ev.value is None)]
         for k, (start, dur) in enumerate(pieces):
             out.append(dataclasses.replace(
                 ev, start=start, dur=dur,
@@ -66,9 +67,9 @@ def _split_at(events: list[Event], points: list[int], bar: score.Bar, triplets: 
     return out
 
 
-def _pieces(start: int, dur: int, bar: score.Bar, triplets: Set[int]) -> list[tuple[int, int]]:
+def _pieces(start: int, dur: int, bar: score.Bar, triplets: Set[int], rest: bool) -> list[tuple[int, int]]:
     out = []
-    for d in score.split_duration(start, dur, bar.ticks, triplets, bar.start_beat):
+    for d in score.split_duration(start, dur, bar.ticks, triplets, bar.start_beat, rest=rest):
         out.append((start, d))
         start += d
     return out
@@ -86,26 +87,53 @@ def _pitch_name(pitch: int, k: Key) -> str:
     return f"{name}{octave}"
 
 
-def _beat_tex(body: str, tick: int, chord: str | None) -> str:
-    """一个拍子：音符或休止 + 时值 + 拍子属性（附点、和弦名写在同一对花括号里）。"""
+def _beat_tex(body: str, tick: int, chord: str | None, lyric: str | None = None) -> str:
+    """一个拍子：音符或休止 + 时值 + 拍子属性（附点、和弦名、歌词写在同一对花括号里）。"""
     dur, prop = _DURATIONS[tick]
     props = [prop] if prop else []
     if chord:
         props.append(f'ch "{_quote(chord)}"')
+    if lyric:
+        props.append(f'lyrics "{_quote(lyric)}"')
     return f"{body}.{dur}" + (f"{{{' '.join(props)}}}" if props else "")
+
+
+# 奏法 → alphaTex 音符属性。击弦和勾弦同一个写法，按音高往上往下显示成 H / P
+_LINKS = {"legato": "h", "slide": "sl"}
+_SLIDE_IN = {"below": "sib", "above": "sia"}
+_SLIDE_OUT = {"down": "sod", "up": "sou"}
+
+
+def _effects(e: tab.TabEvent, first: bool, last: bool) -> str:
+    """一个音被切成几段（连音线相连）时，滑入记在第一段，连奏、滑出从最后一段出发，颤音整个音都有。"""
+    props = []
+    if first and e.slide_in:
+        props.append(_SLIDE_IN[e.slide_in])
+    if e.vibrato:
+        props.append("v")
+    if last and e.link:
+        props.append(_LINKS[e.link])
+    elif last and e.slide_out:
+        props.append(_SLIDE_OUT[e.slide_out])
+    return " ".join(props)
 
 
 def _beat(track: Track, ev: Event, bar_ticks: int, k: Key, chord: str | None) -> str:
     tev = ev.value
     if tev is None:
         # 整小节休止在 5/4 等拍号下不是单一时值，拆开写
-        pieces = [ev.dur] if ev.dur in _DURATIONS else score.split_duration(ev.start, ev.dur, bar_ticks)
+        pieces = [ev.dur] if ev.dur in _DURATIONS else score.split_duration(ev.start, ev.dur, bar_ticks, rest=True)
         return " ".join(_beat_tex("r", d, chord if i == 0 else None) for i, d in enumerate(pieces))
     if track.tuning:
-        notes = [f"{'-' if ev.tie_end else f}.{s}" for s, f in sorted(tev.fingering)]
+        # 按住不动的音（tab.mark_held）只在音的第一段上看；切开后的后几段整个都连过去
+        notes = [f"{'-' if ev.tie_end or s in tev.held else f}.{s}" for s, f in sorted(tev.fingering)]
     else:
         notes = [_pitch_name(p, k) + ("{t}" if ev.tie_end else "") for p in sorted(tev.pitches)]
-    return _beat_tex(notes[0] if len(notes) == 1 else "(" + " ".join(notes) + ")", ev.dur, chord)
+    if effects := _effects(tev, first=not ev.tie_end, last=not ev.tie_start):
+        notes = [f"{n}{{{effects}}}" for n in notes]
+    # 字挂在音的第一段上（跨小节、跨和弦切开的后几段是连音线连过去的）
+    lyric = None if ev.tie_end else track.lyrics.get(tev.start)
+    return _beat_tex(notes[0] if len(notes) == 1 else "(" + " ".join(notes) + ")", ev.dur, chord, lyric)
 
 
 def _track_tex(track: Track, bars: list[score.Bar], k: Key) -> list[str]:

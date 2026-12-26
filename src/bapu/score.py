@@ -6,7 +6,7 @@
 
 from bisect import bisect_right
 from collections.abc import Container
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Generic, TypeVar
 
 import numpy as np
@@ -154,6 +154,47 @@ def quantize_line(
     return out, tri_beats
 
 
+def line_lyrics(notes: list[Note], line: list[tuple[int, int, int]], grid: BeatGrid) -> dict[int, str]:
+    """量化后的旋律（quantize_line 的结果）每个音挂的字：起始 tick → 字。
+
+    带字的音找量化后盖住它起点的那个音（同一格上被并掉的音，字也并过去），几个字落在同一个音上就连起来。
+    """
+    if not line:
+        return {}
+    starts = np.array([s for s, _, _ in line])
+    out: dict[int, str] = {}
+    for n in sorted(notes, key=lambda n: n.onset):
+        if not n.lyric:
+            continue
+        tick = float(grid.beat_position(n.onset)) * TPB
+        k = max(0, int(np.searchsorted(starts, tick + TPB / 4, side="right")) - 1)  # 量化可能把起点往后挪一点
+        out[int(starts[k])] = out.get(int(starts[k]), "") + n.lyric
+    return out
+
+
+def line_marks(notes: list[Note], line: list[tuple[int, int, int]], grid: BeatGrid) -> dict[int, Note]:
+    """量化后的每个音是从哪个音符来的（奏法记在音符上）：起始 tick → 音符。
+
+    同一格上被并掉的音不在里面；它前一个音连向的是它，不是留下来的那个，连奏也就去掉。
+    """
+    notes = sorted(notes, key=lambda n: n.onset)
+    if not notes or not line:
+        return {}
+    pos = np.asarray(grid.beat_position(np.array([n.onset for n in notes]))) * TPB
+    out: dict[int, Note] = {}
+    index: dict[int, int] = {}
+    for start, _, pitch in line:
+        near = [i for i in np.flatnonzero(np.abs(pos - start) <= TPB / 2) if notes[i].pitch == pitch]
+        if near:
+            index[start] = i = min(near, key=lambda i: abs(pos[i] - start))
+            out[start] = notes[i]
+    starts = [s for s, *_ in line]
+    for s, t in zip(starts, starts[1:]):
+        if s in out and out[s].link and index.get(t) != index[s] + 1:
+            out[s] = replace(out[s], link=None)
+    return out
+
+
 def quantize_chords(chords: list[Chord], grid: BeatGrid) -> list[tuple[int, Chord]]:
     out = []
     for c in chords:
@@ -187,12 +228,14 @@ def _syncopation(pos: int, remain: int, bar_ticks: int, triplets: Container[int]
 
 
 def split_duration(start: int, dur: int, bar_ticks: int, triplets: Container[int] = (), bar_beat: int = 0,
-                   syncopate: bool = False) -> list[int]:
+                   syncopate: bool = False, rest: bool = False) -> list[int]:
     """把一个事件拆成可记谱的若干段（用连音线相连）。start 为小节内 tick。
 
     triplets：用三连音网格的拍（全曲拍序号），bar_beat 是这个小节第一拍的序号。
     一个事件可能跨过两种网格的拍，所以逐拍看用哪种时值。
     syncopate：允许切分时值跨拍（见 _syncopation）；音符用，休止仍在拍头切开。
+    rest：休止不用附点四分，附点二分只在三拍的小节里用（整小节），让拍子结构看得出来：
+    4/4 里写成二分 + 四分、四分 + 八分。
     """
     pieces = []
     pos, remain = start, dur
@@ -206,6 +249,8 @@ def split_duration(start: int, dur: int, bar_ticks: int, triplets: Container[int
             for d in _ON_BEAT:
                 # 整拍类时值：不越过小节，二分/全音符只从偶数拍起，附点二分只从小节头起
                 if d > remain or pos + d > bar_ticks or (d >= 2 * TPB and beat % 2 == 1) or (d == 3 * TPB and pos != 0):
+                    continue
+                if rest and (d == 3 * TPB // 2 or (d == 3 * TPB and bar_ticks != 3 * TPB)):
                     continue
                 # 附点四分在下一拍中间结束，三连音拍没有这个位置；
                 # 后面还连着音、整段又在拍头结束时，在拍头切更好读（二分从弱拍起写成两个四分）
@@ -276,7 +321,8 @@ def layout_line(bars: list[Bar], line: list[tuple[int, int, T]], triplet_beats: 
             bar_end = bar_starts[bi] + bar.ticks
             seg_end = min(e, bar_end)
             local = pos - bar_starts[bi]
-            pieces = split_duration(local, seg_end - pos, bar.ticks, triplet_beats, bar.start_beat, p is not None)
+            pieces = split_duration(local, seg_end - pos, bar.ticks, triplet_beats, bar.start_beat,
+                                    syncopate=p is not None, rest=p is None)
             for k, d in enumerate(pieces):
                 ev = Event(local, d, p)
                 if p is not None:

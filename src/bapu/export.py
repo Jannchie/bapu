@@ -6,14 +6,23 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import mido
-from music21 import clef, duration, harmony, key as m21key, meter, metadata, note, stream, tempo, tie
+from music21 import clef, duration, harmony, metadata, meter, note, spanner, stream, tempo, tie
+from music21 import key as m21key
 
 from .beats import BeatGrid
 from .chords import Chord
 from .key import Key
 from .notes import Note
 from .score import TPB, Bar, Event
-from .theory import chord_degree, chord_symbol, choose_ref_octave, fifths, jianpu_degree, spell, spell_chord_root
+from .theory import (
+    choose_ref_octave,
+    chord_degree,
+    chord_symbol,
+    fifths,
+    jianpu_degree,
+    spell,
+    spell_chord_root,
+)
 
 if TYPE_CHECKING:  # pipeline 引用本模块，这里只在类型标注里用它的 PartSpec
     from .pipeline import PartSpec
@@ -42,7 +51,7 @@ def write_midi(
     # tick 0 对应 grid.beats[0]；前面若为负时间则整体平移
     events: list[tuple[int, mido.MetaMessage]] = []
     for i in range(len(beats) - 1):
-        us = int(round((beats[i + 1] - beats[i]) * 1e6))
+        us = round(float(beats[i + 1] - beats[i]) * 1e6)
         events.append((i * MIDI_TPB, mido.MetaMessage("set_tempo", tempo=max(us, 1))))
     prev_n = None
     for a, b in grid.bars():
@@ -58,10 +67,10 @@ def write_midi(
 
     for i, part in enumerate(parts):
         name = part.id
-        channel = i if i < 9 else i + 1  # 9 号通道是打击乐，有音高的声部跳过它
+        channel = part.channel if part.channel is not None else (i if i < 9 else i + 1)  # 9 号通道是打击乐，有音高的声部跳过它
         track = mido.MidiTrack()
         mid.tracks.append(track)
-        track.append(mido.MetaMessage("track_name", name=name))
+        track.append(mido.MetaMessage("track_name", name=part.label.encode("utf-8").decode("latin1") if part.channel is not None else name))
         track.append(mido.Message("program_change", program=part.program, channel=channel))
         msgs: list[tuple[int, int, mido.Message]] = []
         if quantized and name in quantized:
@@ -69,8 +78,8 @@ def write_midi(
         else:
             items = []
             for n in notes.get(name, []):
-                s = int(round(float(grid.beat_position(n.onset)) * MIDI_TPB))
-                e = int(round(float(grid.beat_position(n.offset)) * MIDI_TPB))
+                s = round(float(grid.beat_position(n.onset)) * MIDI_TPB)
+                e = round(float(grid.beat_position(n.offset)) * MIDI_TPB)
                 items.append((s, max(e, s + 10), n.pitch, n.velocity))
         for s, e, p, v in items:
             if s < 0:
@@ -137,15 +146,16 @@ def _beam(part: stream.Part) -> None:
             tmp.insert(el.offset + m.paddingLeft, copy.deepcopy(el))
         try:
             tmp.makeBeams(inPlace=True)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001, S112
             continue
         for src, dst in zip(tmp.notesAndRests, m.notesAndRests):
             dst.beams = src.beams
 
 
 def build_score(bars: list[Bar], k: Key, bpm: float, title: str, parts: Sequence["PartSpec"],
-                chords_on: str | None) -> stream.Score:
-    """parts 里每个声部一份谱表，谱号用它的 clef（F4 低音，其余高音）；和弦记号写在 chords_on 这个声部上。"""
+                chords_on: str | None, marks: dict[int, Note] | None = None) -> stream.Score:
+    """parts 里每个声部一份谱表，谱号用它的 clef（F4 低音，其余高音）；和弦记号写在 chords_on 这个声部上。
+    marks：chords_on 声部的奏法（score.line_marks），连奏写成连线，滑音写成滑音线。"""
     score = stream.Score()
     score.insert(0, metadata.Metadata(title=title))
     for pi, spec in enumerate(parts):
@@ -153,6 +163,7 @@ def build_score(bars: list[Bar], k: Key, bpm: float, title: str, parts: Sequence
         part = stream.Part(id=name)
         part.partName = name
         prev_beats = None
+        onset, link, last = None, None, None  # 正在响的音的起始 tick；它怎么连到下一个音；它的最后一段
         for bar in bars:
             m = stream.Measure(number=bar.index + (0 if bars[0].pickup else 1))
             if bar is bars[0]:
@@ -173,7 +184,14 @@ def build_score(bars: list[Bar], k: Key, bpm: float, title: str, parts: Sequence
                     m.insert(cm.start / TPB, _chord_symbol(cm.chord, k))
             offset = 0.0
             for ev in bar.events.get(name, []):
-                m.insert(offset, _m21_event(ev, k))
+                el = _m21_event(ev, k)
+                m.insert(offset, el)
+                if name == chords_on and marks and not ev.tie_end:
+                    if link and ev.pitch is not None:
+                        part.insert(0, (spanner.Slur if link == "legato" else spanner.Glissando)(last, el))
+                    onset = bar.start_beat * TPB + ev.start if ev.pitch is not None else None
+                    link = marks[onset].link if onset in marks else None
+                last = el
                 offset += ev.dur / TPB
             part.append(m)
         _beam(part)
@@ -182,8 +200,8 @@ def build_score(bars: list[Bar], k: Key, bpm: float, title: str, parts: Sequence
 
 
 def write_musicxml(path: str | Path, bars: list[Bar], k: Key, bpm: float, title: str,
-                   parts: Sequence["PartSpec"]) -> None:
-    score = build_score(bars, k, bpm, title, parts, chords_on=parts[0].id if parts else None)
+                   parts: Sequence["PartSpec"], marks: dict[int, Note] | None = None) -> None:
+    score = build_score(bars, k, bpm, title, parts, chords_on=parts[0].id if parts else None, marks=marks)
     score.write("musicxml", fp=str(path), makeNotation=False)
 
 

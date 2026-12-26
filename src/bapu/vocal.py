@@ -19,6 +19,7 @@ import numpy as np
 
 from . import audio, melody, poly
 from .device import DEVICE
+from .lyrics import body_pitch
 from .notes import Note
 
 RANGE = (40, 88)  # 人声音域（MIDI）
@@ -57,19 +58,22 @@ def _refine_vocal_pitch(notes: list[Note], y: np.ndarray, sr: int) -> tuple[list
     return notes, tuning
 
 
-def _external(tool: str, runner: str, y: np.ndarray, sr: int) -> list[list[float]]:
-    """在 tools/<tool>/.venv 里跑 scripts/vocal_runners/<runner>，返回 [[onset, offset, 浮点音高], ...]。
+def tool_python(tool: str) -> Path:
+    """tools/<tool> 自己环境里的 python"""
+    python = TOOLS / tool / ".venv/Scripts/python.exe"
+    return python if python.exists() else TOOLS / tool / ".venv/bin/python"
+
+
+def _external(tool: str, runner: str, y: np.ndarray, sr: int) -> list:
+    """在 tools/<tool>/.venv 里跑 scripts/vocal_runners/<runner>，返回它写的 JSON（格式见各 runner）。
 
     依赖和 bapu 冲突的模型（ROSVOT 要 python 3.9，YourMT3 要 transformers 4.39）单独建环境、靠子进程隔离。
     """
-    python = TOOLS / tool / ".venv/Scripts/python.exe"
-    if not python.exists():
-        python = TOOLS / tool / ".venv/bin/python"
     with tempfile.TemporaryDirectory() as d:
         wav, out, jobs = Path(d) / "in.wav", Path(d) / "out.json", Path(d) / "jobs.json"
         audio.save(wav, y, sr)
         jobs.write_text(json.dumps([[str(wav), str(out)]]), encoding="utf-8")
-        subprocess.run([str(python), str(RUNNERS / runner), str(jobs)], check=True, capture_output=True)
+        subprocess.run([str(tool_python(tool)), str(RUNNERS / runner), str(jobs)], check=True, capture_output=True)
         return json.loads(out.read_text(encoding="utf-8"))
 
 
@@ -160,17 +164,6 @@ def _confident_pitch(f0: tuple[np.ndarray, np.ndarray], a: float, b: float, tol:
     if q75 - q25 > 0.6 or abs(med - round(med)) > tol:
         return None
     return int(round(med))
-
-
-def _body_pitch(f0: tuple[np.ndarray, np.ndarray], a: float, b: float) -> float | None:
-    """一个音符中间 60%（避开起音和收尾的滑音）的 CREPE 音高中位数；有声帧不够或不到六成时给 None。"""
-    midi, conf = f0
-    d = b - a
-    i0, i1 = int((a + 0.2 * d) / melody.FRAME), int((b - 0.2 * d) / melody.FRAME) + 1
-    voiced = conf[i0:i1] > 0.5
-    if voiced.sum() < 3 or voiced.mean() <= 0.6:
-        return None
-    return float(np.median(midi[i0:i1][voiced]))
 
 
 @dataclass
@@ -278,7 +271,7 @@ def _snap(notes: list[list[float]], crepe: _Crepe, tol: float) -> None:
     """SOME 音高离半音格超过 tol（滑音被平均到两个半音之间）的，改用 CREPE 主体音高。原地改。"""
     for n in notes:
         if abs(n[2] - round(n[2])) > tol:
-            p = _body_pitch(crepe.f0, n[0], n[1])
+            p = body_pitch(crepe.f0, n[0], n[1])
             if p is not None and abs(p - n[2]) < 1.5:
                 n[2] = p
 
@@ -327,11 +320,23 @@ def some_detail(y: np.ndarray, sr: int) -> tuple[list[Note], float]:
     return _detail(*_some_raw(y, sr), y, sr)
 
 
-def some_both(y: np.ndarray, sr: int) -> tuple[list[Note], float, list[Note]]:
-    """SOME 只跑一次，给出两种后处理：(默认音符, 音准偏移, 保留快速经过音的音符)。"""
+@dataclass
+class Both:
+    """模型只跑一次的两种后处理，和途中算出来的主唱曲线（后面认奏法还要用）。"""
+
+    notes: list[Note]
+    tuning: float  # 音准偏移
+    detail: list[Note]  # 保留快速经过音的音符
+    f0: tuple[np.ndarray, np.ndarray]  # melody.pitch_track
+    onset: np.ndarray  # onset_envelope
+
+
+def some_both(y: np.ndarray, sr: int) -> Both:
+    """SOME 只跑一次。"""
     raw, onset = _some_raw(y, sr)
     notes, tuning = refine(raw, onset)
-    return notes, tuning, _detail(raw, onset, y, sr)[0]
+    f0 = melody.pitch_track(y, sr)
+    return Both(notes, tuning, refine(raw, onset, DETAIL, f0)[0], f0, onset)
 
 
 def _detail(raw: list[list[float]], onset: np.ndarray, y: np.ndarray, sr: int) -> tuple[list[Note], float]:
@@ -357,9 +362,35 @@ def rosvot(y: np.ndarray, sr: int) -> tuple[list[Note], float]:
     return _from_float_notes(_external("ROSVOT", "rosvot_infer.py", y, sr))
 
 
+def vote(passes: list[list[list[float]]], need: int = 2, tol: float = 0.06) -> list[list[float]]:
+    """同一段人声转写几遍的结果合并成一份单音旋律。
+
+    同音高、起音差不到 tol 秒的算同一个音，时间取中位数。票多的先放；不够 need 票的只用来补空，
+    不和已放下的音重叠才留：整句只有一遍认出来时，也比漏掉好。
+    """
+    groups: list[list[tuple[float, float, float, int]]] = []
+    for note in sorted((a, b, p, k) for k, notes in enumerate(passes) for a, b, p in notes):
+        for g in reversed(groups[-12:]):
+            if g[0][2] == note[2] and note[3] not in {n[3] for n in g} and abs(note[0] - np.mean([n[0] for n in g])) <= tol:
+                g.append(note)
+                break
+        else:
+            groups.append([note])
+    merged = [(float(np.median([n[0] for n in g])), float(np.median([n[1] for n in g])), g[0][2], len(g)) for g in groups]
+    out: list[list[float]] = []
+    for a, b, p, votes in sorted(merged, key=lambda n: (-n[3], n[0])):
+        limit = 0.6 if votes >= need else 0.3  # 和已有的音重叠超过较短者的这个比例就不要
+        if all(abs(a - x) >= 0.05 and min(b, y) - max(a, x) <= limit * min(b - a, y - x) for x, y, _ in out):
+            out.append([a, b, p])
+    out.sort()
+    for cur, nxt in zip(out, out[1:]):
+        cur[1] = min(cur[1], nxt[0])
+    return out
+
+
 @cache
 def _yourmt3_raw_cached(key: str, y: bytes, sr: int) -> list[list[float]]:
-    return _external("YourMT3", "yourmt3_infer.py", np.frombuffer(y, dtype=np.float32), sr)
+    return vote(_external("YourMT3", "yourmt3_infer.py", np.frombuffer(y, dtype=np.float32), sr))
 
 
 def _yourmt3_raw(y: np.ndarray, sr: int) -> list[list[float]]:
@@ -371,7 +402,7 @@ def _yourmt3_raw(y: np.ndarray, sr: int) -> list[list[float]]:
 def yourmt3(y: np.ndarray, sr: int) -> tuple[list[Note], float]:
     """YourMT3+（MLSP 2024，多乐器转写，YPTF.MoE+Multi）只取歌声：音高是整数，不做后处理。
 
-    MIR-ST500 测试集 16 首 COnP 0.683（SOME 0.580，16 首都更高），加 refine 的后处理反而略降。
+    错开起点跑四遍再投票（见 vote），MIR-ST500 测试集 16 首 COnP 0.708（只跑一遍 0.683，SOME 0.580）。
     需要先按 README 建好 tools/YourMT3/.venv。
     """
     return _round_notes(_yourmt3_raw(y, sr)), 0.0
@@ -387,18 +418,19 @@ def yourmt3_detail(y: np.ndarray, sr: int) -> tuple[list[Note], float]:
     return _detail(_yourmt3_raw(y, sr), onset_envelope(y, sr), y, sr)
 
 
-def yourmt3_both(y: np.ndarray, sr: int) -> tuple[list[Note], float, list[Note]]:
-    """YourMT3+ 只跑一次，给出 (默认音符, 音准偏移, 保留快速经过音的音符)。
+def yourmt3_both(y: np.ndarray, sr: int) -> Both:
+    """YourMT3+ 只跑一次。
 
     YourMT3 的音高是整数，测不出音准偏移，改从 DETAIL 本来就要跑的 CREPE 音高估。
     """
     raw = _yourmt3_raw(y, sr)
     f0 = melody.pitch_track(y, sr)
     tuning = melody.estimate_tuning(f0[0], f0[1] > 0.5)
-    return _round_notes(raw), tuning, refine(raw, onset_envelope(y, sr), DETAIL, f0)[0]
+    onset = onset_envelope(y, sr)
+    return Both(_round_notes(raw), tuning, refine(raw, onset, DETAIL, f0)[0], f0, onset)
 
 
-def transcribe_both(y: np.ndarray, sr: int) -> tuple[list[Note], float, list[Note]]:
+def transcribe_both(y: np.ndarray, sr: int) -> Both:
     """扒谱流程用的人声转写：YourMT3+；没建好 tools/YourMT3 环境或运行失败时退回 SOME。"""
     try:
         return yourmt3_both(y, sr)

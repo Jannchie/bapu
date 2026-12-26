@@ -12,10 +12,10 @@ Viterbi 的状态是「按法 + 左手把位」：手停在把位 h 时，四根
 
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import pairwise
 
 import numpy as np
 
-from . import score
 from .beats import BeatGrid
 from .notes import Note
 from .score import TPB
@@ -37,6 +37,10 @@ W_STRETCH = 1.0  # 扩指（跨度超过 HAND）
 W_OPEN = 0.0  # 和弦里每根空弦（不用按）的奖励；搜索结果为 0：真人并不特意多用空弦
 W_MOVE = 0.4  # 换把每移动一品
 W_SHIFT = 0.5  # 换把的固定代价
+W_POSITION_CHORDS = 0.06  # 伴奏（hold）用的把位代价：和弦按在低把位好读也好弹，比独奏的偏好强一些
+W_LINK = 4.0  # 连奏、滑音的两个音不在同一根弦上（击弦、滑音只能在一根弦上做），比换把贵得多
+W_HOLD = 1.0  # 前后相接的同一个音换了弦（按住的音没法连过去，谱上要重写一遍）
+MAX_VOICES = 4  # 精简后的和弦最多几个音
 
 
 Fingering = tuple[tuple[int, int], ...]  # ((弦, 品), ...)，弦从 1 开始
@@ -48,6 +52,12 @@ class TabEvent:
     end: int
     pitches: tuple[int, ...]
     fingering: Fingering = ()
+    # 奏法，见 notes.Note 的同名字段；只有单音声部有
+    link: str | None = None
+    slide_in: str | None = None
+    slide_out: str | None = None
+    vibrato: bool = False
+    held: frozenset[int] = frozenset()  # 从上一个事件按住不动的弦（同弦同品、前后相接）：谱上写成连音，不再写品格
 
 
 # ---------------------------------------------------------------- 量化
@@ -100,6 +110,47 @@ def _fit_range(pitches: list[int], tuning: tuple[int, ...] | None) -> list[int]:
     while len(ps) > len(tuning):
         ps.pop(len(ps) // 2)
     return ps
+
+
+# ---------------------------------------------------------------- 精简
+
+
+def simplify(events: list[TabEvent]) -> list[TabEvent]:
+    """多音声部排谱前的精简：转写把按住的和弦每个十六分音符都记一遍，原样排出来满屏数字，没法读。
+
+    和弦超过 MAX_VOICES 个音时减音（见 _thin）；前后相接、音完全一样的事件合成一个长的。
+    按住不动的音在指法排好之后由 mark_held 标出来，谱上写成连音。只影响谱面，播放和 MIDI 用的还是转写原样。
+    """
+    out: list[TabEvent] = []
+    for e in events:
+        pitches = _thin(e.pitches, MAX_VOICES)
+        if out and out[-1].end == e.start and out[-1].pitches == pitches:
+            out[-1].end = e.end
+            continue
+        out.append(TabEvent(e.start, e.end, pitches))
+    return out
+
+
+def _thin(pitches: tuple[int, ...], n: int) -> tuple[int, ...]:
+    """减到 n 个音：先去掉和别的音同音名的八度叠加（最低音、最高音留着），还多就留最低音和最高的 n-1 个。"""
+    if len(pitches) <= n:
+        return pitches
+    low, *middle, top = pitches
+    names = {low % 12, top % 12}
+    keep = []
+    for p in middle:
+        if p % 12 not in names:
+            names.add(p % 12)
+            keep.append(p)
+    voiced = [low, *keep, top]
+    return tuple(voiced if len(voiced) <= n else [low, *voiced[-(n - 1):]])
+
+
+def mark_held(events: list[TabEvent]) -> None:
+    """标出按住不动的音：和上一个事件前后相接、同一根弦同一品。指法要先排好（assign_fingering）。"""
+    for prev, e in pairwise(events):
+        if prev.end == e.start:
+            e.held = frozenset(s for s, f in e.fingering if (s, f) in prev.fingering)
 
 
 # ---------------------------------------------------------------- 指法
@@ -157,7 +208,7 @@ def _enumerate(pitches: tuple[int, ...], tuning: tuple[int, ...]) -> list[Finger
 def _uncrossed(fing: Fingering, tuning: tuple[int, ...]) -> bool:
     by_pitch = sorted(((tuning[s - 1] + f, s) for s, f in fing))
     strings = [s for _, s in by_pitch]
-    return all(a > b for a, b in zip(strings, strings[1:]))
+    return all(a > b for a, b in pairwise(strings))
 
 
 def hand_positions(fing: Fingering) -> range:
@@ -178,29 +229,62 @@ def static_cost(fing: Fingering) -> float:
     return cost
 
 
-def state_cost(fing: Fingering, h: int) -> float:
+def state_cost(fing: Fingering, h: int, w_position: float = W_POSITION) -> float:
     """按法在把位 h 上的代价：按法本身 + 把位高低。"""
     far_open = len(fing) == 1 and fing[0][1] == 0 and h >= 5
-    return static_cost(fing) + W_POSITION * h + (W_FAR_OPEN if far_open else 0.0)
+    return static_cost(fing) + w_position * h + (W_FAR_OPEN if far_open else 0.0)
 
 
-def assign_fingering(events: list[TabEvent], tuning: tuple[int, ...]) -> None:
-    """Viterbi，状态为（按法, 把位）。原地写入 event.fingering；按不了的事件去掉。"""
+def _string_of(fing: Fingering, tuning: tuple[int, ...]) -> dict[int, int]:
+    """按法里每个音高在哪根弦上"""
+    return {tuning[s - 1] + f: s for s, f in fing}
+
+
+def assign_fingering(events: list[TabEvent], tuning: tuple[int, ...], *, max_fret: int = MAX_FRET,
+                     shift_weight: float = 1, skip_weight: float = 0, hold: bool = False,
+                     fixed_strings: dict[int, int] | None = None) -> None:
+    """Viterbi，状态为（按法, 把位）。原地写入 event.fingering；按不了的事件去掉。
+
+    hold：伴奏用。前后相接的两个事件里都有的音尽量留在同一根弦上（换弦收 W_HOLD），排完标出按住的音（mark_held），
+    谱上写成连音；把位代价用 W_POSITION_CHORDS。
+    """
+    w_position = W_POSITION_CHORDS if hold else W_POSITION
     events[:] = [e for e in events if candidates(e.pitches, tuning)]
     if not events:
         return
+    cands = [candidates(e.pitches, tuning) for e in events]
     # 每个事件的状态：(按法下标, 把位, 单个按法代价)
     states = []
-    for e in events:
-        cands = candidates(e.pitches, tuning)
-        states.append([(i, h, state_cost(c, h)) for i, c in enumerate(cands) for h in hand_positions(c)])
+    for event, choices in zip(events, cands, strict=True):
+        fixed = fixed_strings.get(event.start) if fixed_strings else None
+        options = [
+            (i, h, state_cost(c, h, w_position))
+            for i, c in enumerate(choices)
+            if fixed is None or c[0][0] == fixed
+            if all(f <= max_fret for _, f in c)
+            for h in hand_positions(c)
+        ]
+        if not options:
+            raise ValueError("所选品位无法演奏该音，请调整八度或最高品")
+        states.append(options)
+    idx = [np.array([i for i, _, _ in st]) for st in states]  # 每个状态用的按法下标
     cost = np.array([c for *_, c in states[0]])
     back: list[np.ndarray] = []
     for k in range(1, len(events)):
         prev_h = np.array([h for _, h, _ in states[k - 1]])
         cur_h = np.array([h for _, h, _ in states[k]])
         move = np.abs(cur_h[:, None] - prev_h[None, :])
-        trans = W_MOVE * move + W_SHIFT * (move > 0)
+        trans = shift_weight * (W_MOVE * move + W_SHIFT * (move > 0))
+        if skip_weight:
+            prev_s, cur_s = (np.array([c[0][0] for c in cands[j]])[idx[j]] for j in (k - 1, k))
+            trans += skip_weight * np.maximum(0, np.abs(cur_s[:, None] - prev_s) - 1)
+        if hold and events[k - 1].end == events[k].start:
+            moved = _moved(events[k - 1].pitches, events[k].pitches, tuning)
+            if moved is not None:
+                trans = trans + W_HOLD * moved[idx[k][:, None], idx[k - 1][None, :]]
+        if events[k - 1].link:
+            broken = np.array([[not _linkable(events[k - 1].link, p, q) for p in cands[k - 1]] for q in cands[k]])
+            trans = trans + W_LINK * broken[idx[k][:, None], idx[k - 1][None, :]]
         # 中间空一拍以上，手有时间挪：换把代价减半
         if (events[k].start - events[k - 1].end) / TPB >= 1:
             trans = trans * 0.5
@@ -210,14 +294,48 @@ def assign_fingering(events: list[TabEvent], tuning: tuple[int, ...]) -> None:
         cost = total[np.arange(len(cur_h)), arg] + np.array([c for *_, c in states[k]])
     j = int(cost.argmin())
     for k in range(len(events) - 1, -1, -1):
-        events[k].fingering = candidates(events[k].pitches, tuning)[states[k][j][0]]
+        events[k].fingering = cands[k][states[k][j][0]]
         if k > 0:
             j = int(back[k - 1][j])
+    for prev, e in pairwise(events):
+        if prev.link and not _linkable(prev.link, prev.fingering, e.fingering):
+            prev.link = None  # 一根弦上弹不出来的连奏不标，老实重新拨
+    if hold:
+        mark_held(events)
 
 
-def line_events(line: list[tuple[int, int, int]], tuning: tuple[int, ...] | None) -> list[TabEvent]:
+def _linkable(link: str, prev: Fingering, cur: Fingering) -> bool:
+    """两个单音能不能连着弹：同一根弦；滑音两头都要按着弦，击弦、勾弦只有勾到空弦可以不按。"""
+    (s, f), (t, g) = prev[0], cur[0]
+    return s == t and f > 0 and (g > 0 or link == "legato")
+
+
+@lru_cache(maxsize=4096)
+def _moved(prev: tuple[int, ...], cur: tuple[int, ...], tuning: tuple[int, ...]) -> np.ndarray | None:
+    """相接的两个和弦里共有的音，按 [当前按法, 前一按法] 数有几个换了弦；没有共有的音时为 None。
+    伴奏里同样的和弦进行反复出现，按音高缓存。"""
+    common = set(prev) & set(cur)
+    if not common:
+        return None
+    prev_s = [_string_of(c, tuning) for c in candidates(prev, tuning)]
+    cur_s = [_string_of(c, tuning) for c in candidates(cur, tuning)]
+    return np.array([[sum(1 for p in common if p in a and p in b and a[p] != b[p]) for a in prev_s] for b in cur_s])
+
+
+def line_events(line: list[tuple[int, int, int]], tuning: tuple[int, ...] | None,
+                marks: dict[int, Note] | None = None) -> list[TabEvent]:
     """单音旋律（score.quantize_line 的结果，和简谱、五线谱同一份）→ 事件。
 
-    起止原样保留（可能在三连音网格上），乐谱里的节奏才和简谱一致。
+    起止原样保留（可能在三连音网格上），乐谱里的节奏才和简谱一致。marks：score.line_marks，奏法从那里来。
     """
-    return [TabEvent(start, end, tuple(_fit_range([pitch], tuning))) for start, end, pitch in line]
+    events = [TabEvent(start, end, tuple(_fit_range([pitch], tuning))) for start, end, pitch in line]
+    for e in events:
+        if marks and (n := marks.get(e.start)):
+            e.link, e.slide_in, e.slide_out, e.vibrato = n.link, n.slide_in, n.slide_out, n.vibrato
+    for (*_, p), (*_, q), a, b in zip(line, line[1:], events, events[1:]):
+        # 量化后中间有休止，或移八度时两个音移得不一样，就连不上了
+        if a.end != b.start or b.pitches[0] - a.pitches[0] != q - p:
+            a.link = None
+    if events:
+        events[-1].link = None
+    return events
