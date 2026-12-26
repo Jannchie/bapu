@@ -9,15 +9,23 @@ from beat_this.inference import Audio2Beats
 from .device import DEVICE
 
 
+def tempo_of(beats: np.ndarray) -> float:
+    """一串拍点的速度（BPM）：拍长的中位数换算，不到两拍时按 120。"""
+    return float(60.0 / np.median(np.diff(beats))) if len(beats) > 1 else 120.0
+
+
 @dataclass
 class BeatGrid:
     beats: np.ndarray  # 每一拍的时间（秒），头尾已补齐到覆盖整段音频
     beats_per_bar: int  # 名义拍号（每小节几拍）
     bar_starts: np.ndarray = field(default_factory=lambda: np.array([0]))  # 每小节第一拍在 beats 中的下标
+    nominal_tempo: float | None = None  # 用户指定的 BPM：谱上照它写，不用实测的中位数
 
     @property
     def tempo(self) -> float:
-        return float(60.0 / np.median(np.diff(self.beats)))
+        if self.nominal_tempo:
+            return float(self.nominal_tempo)
+        return tempo_of(self.beats)
 
     @property
     def beat_in_bar(self) -> np.ndarray:
@@ -76,9 +84,10 @@ def regularize(beats: np.ndarray) -> np.ndarray:
     if len(beats) < 4:
         return beats
     out = [beats[0]]
-    for t in beats[1:]:
-        recent = np.diff(out[-9:]) if len(out) > 2 else np.diff(beats[:9])
-        period = float(np.median(recent))
+    # 拍长看检测到的拍，不看已经输出的：自由节奏段拍子稀，跟着输出走会停在两倍拍长上，之后每隔一拍丢一拍
+    gaps = np.diff(beats)
+    for i, t in enumerate(beats[1:]):
+        period = float(np.median(gaps[max(0, i - 16) : i + 17]))
         gap = t - out[-1]
         if gap < period * 0.6:
             continue
