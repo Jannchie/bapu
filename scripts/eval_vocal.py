@@ -24,19 +24,18 @@ import json
 import sys
 from pathlib import Path
 
-import mir_eval
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from bapu import audio, separate, vocal  # noqa: E402
 from bapu.notes import Note  # noqa: E402
+from note_metrics import METRICS, scores  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data/MIR-ST500"
 OUT = ROOT / "out/mirst500"
 STEMS = ("lead", "vocals")  # lead：karaoke 拆出的主唱；vocals：全部人声（对照 karaoke 是否有帮助）
-METRICS = ("COnPOff", "COnP", "COn")
 
 
 def stem_audio(song_id: str, stem: str) -> tuple[np.ndarray, int]:
@@ -60,24 +59,6 @@ def transcribe(song_id: str, stem: str, method: str, redo: bool) -> list[Note]:
     notes, _ = vocal.transcribe(y, sr, method)
     cache.write_text(json.dumps([n.to_dict() for n in notes]), encoding="utf-8")
     return notes
-
-
-def scores(ref: list[list[float]], est: list[Note]) -> dict[str, float]:
-    hz = lambda p: 440 * 2 ** ((np.asarray(p, dtype=float) - 69) / 12)  # noqa: E731
-    r = np.array(ref)
-    ri, rp = r[:, :2], hz(r[:, 2])
-    if not est:
-        return dict.fromkeys(METRICS, 0.0)
-    ei = np.array([[n.onset, n.offset] for n in est])
-    ep = hz([n.pitch for n in est])
-    tr = mir_eval.transcription
-    return {
-        "COnPOff": tr.precision_recall_f1_overlap(ri, rp, ei, ep, onset_tolerance=0.05, pitch_tolerance=50,
-                                                  offset_ratio=0.2, offset_min_tolerance=0.05)[2],
-        "COnP": tr.precision_recall_f1_overlap(ri, rp, ei, ep, onset_tolerance=0.05, pitch_tolerance=50,
-                                               offset_ratio=None)[2],  # type: ignore[arg-type]
-        "COn": tr.onset_precision_recall_f1(ri, ei, onset_tolerance=0.05)[2],
-    }
 
 
 LAGS = np.arange(-0.12, 0.1201, 0.005)
