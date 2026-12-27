@@ -1,6 +1,7 @@
 /** 自己控制的平滑滚动：时长固定、不过冲，随时能被新的目标或用户的滚轮打断。 */
 
-const reduced = matchMedia('(prefers-reduced-motion: reduce)')
+/** 系统设了减少动态效果 */
+export const reduced = matchMedia('(prefers-reduced-motion: reduce)')
 const running = new WeakMap<HTMLElement, number>()
 
 /** 最近的能纵向滚动的祖先 */

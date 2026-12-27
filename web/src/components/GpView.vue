@@ -6,10 +6,12 @@ import { hasOpenLayer, RButton, RPopover, RSegmented, RSelect, useSidebar, vTool
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { api as server, type BarWarning, type ScoreAudio } from '../api'
 import { fmtTime } from '../clock'
+import { fretboardOn, isStringed, type Position } from '../fretboard'
 import { nextRate, RATE_OPTIONS } from '../engine'
 import { colors, DEFAULT_FORMS, FORMS, fonts, paper, recolor, rhythmMode, saveGp, showForms, sizing, toggle, type Form } from '../score-look'
 import { scheme } from '../scheme'
 import { glide, scrollParent } from '../scroll'
+import Fretboard from './Fretboard.vue'
 
 /**
  * 打开的 Guitar Pro 文件，或由 PDF 转成的 alphaTex（这时有 warnings：自检没通过的小节）。
@@ -39,12 +41,15 @@ const st = reactive({
   ready: false, playing: false, time: 0, end: 0, bar: 0, rate: 1,
   loop: false, metronome: false, countIn: false, ranged: false,
 })
+/** 放到按演奏顺序的第几小节、小节内第几 tick */
+const played = shallowRef({ index: 0, tick: 0 })
 const volume = ref(1)
 const mix = ref<{ volume: number; solo: boolean }[]>([])
 let api: alphaTab.AlphaTabApi | null = null
 
 const tracks = computed(() => score.value?.tracks ?? [])
-const anyStringed = computed(() => shown.value.some(i => tracks.value[i]?.staves.some(s => s.isStringed)))
+const shownTracks = computed(() => tracks.value.filter(t => shown.value.includes(t.index)))
+const anyStringed = computed(() => shownTracks.value.some(isStringed))
 const title = computed(() => score.value?.title || props.name)
 const facts = computed(() => {
   const s = score.value
@@ -103,7 +108,7 @@ function render() {
     api.settings.notation.rhythmMode = rhythm
     api.updateSettings()
   }
-  const list = s.tracks.filter(t => shown.value.includes(t.index))
+  const list = shownTracks.value
   // 换声部、形式时不重新装载 MIDI，播放位置留在原处
   if (api.score === s) api.renderTracks(list)
   else api.renderScore(s, list.map(t => t.index))
@@ -146,7 +151,10 @@ function mount() {
   a.playerPositionChanged.on(e => {
     st.time = e.currentTime / 1000
     st.end = e.endTime / 1000
-    st.bar = bars()[barIndex(e.currentTick)]?.masterBar.index ?? 0
+    const index = barIndex(e.currentTick)
+    const at = bars()[index]
+    st.bar = at?.masterBar.index ?? 0
+    played.value = { index, tick: Math.max(0, e.currentTick - (at?.start ?? 0)) }
     if (seeking && e.isSeek) {
       seeking = false
       reveal()
@@ -158,7 +166,7 @@ function mount() {
     const s = parse(a.settings)
     mix.value = s.tracks.map(() => ({ volume: 1, solo: false }))
     // 默认看第一条弦乐器轨
-    shown.value = [Math.max(0, s.tracks.findIndex(t => t.staves.some(x => x.isStringed)))]
+    shown.value = [Math.max(0, s.tracks.findIndex(isStringed))]
     score.value = s
   } catch (e) {
     failed.value = isLocked()
@@ -177,6 +185,14 @@ function barIndex(tick: number) {
   const list = bars()
   while (i + 1 < list.length && list[i + 1].start <= tick) i++
   return i
+}
+
+/** 指板图用的位置。录音没和谱对齐时不知道放到了哪里 */
+function position(): Position | null {
+  if (unaligned.value) return null
+  const { index, tick } = played.value
+  const ahead = bars().slice(index, index + 5).map(b => b.masterBar.index)
+  return { bar: ahead[0] ?? 0, tick, ahead }
 }
 
 /** 每个小节（反复的按演奏顺序展开）的起点落在录音的哪里。片段示范的开头几小节在录音之前，是负数 */
@@ -434,6 +450,7 @@ onBeforeUnmount(() => {
               {{ f.label }}
             </button>
           </div>
+          <button type="button" class="chip" :aria-pressed="fretboardOn && anyStringed" :disabled="!anyStringed" @click="fretboardOn = !fretboardOn">指板</button>
         </div>
       </div>
       <div class="page-body">
@@ -443,6 +460,7 @@ onBeforeUnmount(() => {
           <p class="empty-text">{{ failed }}</p>
         </div>
         <div v-show="!failed" class="score-paper-host" :class="{ 'gp--unaligned': unaligned }"><div ref="surface" class="score-paper" /></div>
+        <Fretboard v-if="score && fretboardOn" :tracks="shownTracks" :position="position" :playing="st.playing" />
       </div>
     </div>
   </main>

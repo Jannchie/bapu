@@ -7,8 +7,10 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import type { Analysis, JobOptions } from '../api'
 import { barAt, now } from '../clock'
 import { engine } from '../engine'
+import { fretboardOn, isStringed, type Position } from '../fretboard'
 import { A4_WIDTH, colors, DEFAULT_FORMS, FORMS, fonts, INK, paper, recolor, rhythmElsewhere, rhythmMode, saveGp, showForms, sizing, toggle, type Form } from '../score-look'
 import { glide, scrollParent, stopGlide } from '../scroll'
+import Fretboard from './Fretboard.vue'
 
 type Handler = alphaTab.ToNextBeatAnimatingCursorHandler
 type MasterBarBounds = alphaTab.rendering.MasterBarBounds
@@ -79,6 +81,7 @@ const parts = ref<string[]>(stored('bapu.scoreTracks', ['vocals']))
 const forms = ref<Form[]>(stored<Form>('bapu.scoreForms', DEFAULT_FORMS))
 
 const surface = ref<HTMLDivElement>()
+const fretboard = ref<InstanceType<typeof Fretboard>>()
 const api_ = shallowRef<alphaTab.AlphaTabApi | null>(null)
 const score = shallowRef<alphaTab.model.Score | null>(null)
 const state = ref<'loading' | 'empty' | 'ready' | 'error'>('loading')
@@ -91,7 +94,7 @@ const shown = computed(() => {
   const hit = tracks.value.filter(t => parts.value.includes(t.shortName))
   return hit.length ? hit : tracks.value.slice(0, 1)
 })
-const anyStringed = computed(() => shown.value.some(t => t.staves[0]?.isStringed))
+const anyStringed = computed(() => shown.value.some(isStringed))
 
 const editing = ref(false)
 const selectedNote = ref('')
@@ -364,18 +367,29 @@ function cursorPath(lookup: alphaTab.rendering.BoundsLookup, mb: MasterBarBounds
   return path
 }
 
-/** 按引擎时间摆光标：小节的起止时间（alphaTab 的同步点）换成小节内的拍位置，再在 cursorPath 上插值 */
+/** 第 t 秒在谱上的位置：第几小节，和在小节里走了几成（按小节的起止时间，也就是 alphaTab 的同步点） */
+function locate(t: number): [bar: number, part: number] {
+  const bars = props.analysis.bars
+  const i = Math.max(0, barAt(bars, t))
+  const end = bars[i + 1]?.time ?? props.analysis.duration
+  return [i, Math.min(1, Math.max(0, (t - bars[i].time) / (end - bars[i].time || 1)))]
+}
+
+/** 指板图用的位置 */
+function position(): Position | null {
+  if (!props.analysis.bars.length) return null
+  const [bar, part] = locate(now.value)
+  return { bar, tick: part * (score.value?.masterBars[bar]?.calculateDuration() ?? 0), ahead: [0, 1, 2, 3, 4].map(i => bar + i) }
+}
+
+/** 按引擎时间摆光标：小节内的拍位置在 cursorPath 上插值 */
 function moveCursor() {
   const c = cursor.beatCursor
   const lookup = api_.value?.boundsLookup
-  const bars = props.analysis.bars
-  if (!c || !lookup || !bars.length) return
-  const t = engine.time()
-  const i = Math.max(0, barAt(bars, t))
+  if (!c || !lookup || !props.analysis.bars.length) return
+  const [i, pos] = locate(engine.time())
   const mb = lookup.findMasterBarByIndex(i)
   if (!mb) return
-  const end = bars[i + 1]?.time ?? props.analysis.duration
-  const pos = Math.min(1, Math.max(0, (t - bars[i].time) / (end - bars[i].time || 1)))
   const path = cursorPath(lookup, mb)
   let k = 1
   while (k < path.length - 1 && path[k][0] <= pos) k++
@@ -420,14 +434,15 @@ let anchorTimer = 0
 /** 光标所在的小节 */
 let cursorBar = -1
 
-/** 谱面露在外面的那一段：上沿在谱面里的 y，和高度。粘在面板顶上的页头盖住的部分不算 */
+/** 谱面露在外面的那一段：上沿在谱面里的 y，和高度。粘在面板顶上的页头、底下的指板图盖住的部分不算 */
 function viewport() {
   if (!scroller || !surface.value) return null
   const box = scroller.getBoundingClientRect()
   const head = scroller.querySelector('.page-top')
   const sticky = head && getComputedStyle(head).position === 'sticky' ? head.getBoundingClientRect().bottom : box.top
   const top = Math.max(box.top, sticky)
-  return { top: top - surface.value.getBoundingClientRect().top, height: box.top + scroller.clientHeight - top }
+  const neck = fretboard.value?.$el.offsetHeight ?? 0 // 没有弦乐器轨时它是空的
+  return { top: top - surface.value.getBoundingClientRect().top, height: box.top + scroller.clientHeight - neck - top }
 }
 
 /** 小节所在的那一行（几个声部、几种形式叠在一起算一行） */
@@ -769,6 +784,7 @@ onBeforeUnmount(() => {
           {{ f.label }}
         </button>
       </div>
+      <button type="button" class="chip" :aria-pressed="fretboardOn && anyStringed" :disabled="!anyStringed" @click="fretboardOn = !fretboardOn">指板</button>
       <button v-if="canEdit" type="button" class="chip" :aria-pressed="editing" :disabled="busy" @click="toggleEditor">
         {{ editing ? '完成指法' : '编辑指法' }}
       </button>
@@ -804,6 +820,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div ref="surface" class="score__surface score-paper" :class="{ 'is-hidden': state !== 'ready' }" />
+    <Fretboard ref="fretboard" v-if="state === 'ready' && fretboardOn" :tracks="shown" :position="position" :playing="engine.state.playing" />
   </div>
 </template>
 
