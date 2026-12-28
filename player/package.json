@@ -9,6 +9,7 @@
   "exports": {
     "./uno.config": "./uno.config.ts",
     "./style.css": "./src/style.css",
+    "./server/*": "./server/*.ts",
     "./*.vue": "./src/*.vue",
     "./*": "./src/*.ts"
   },

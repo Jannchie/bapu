@@ -1,5 +1,4 @@
 appId: com.jannchie.bapu
-productName: 曲谱
 directories:
   output: release
 # 主进程、曲库服务和更新都打进 dist/main.js 了，不用带 node_modules
@@ -20,11 +19,8 @@ win:
   icon: build/icon.ico
 nsis:
   oneClick: false
-  perMachine: false
   allowToChangeInstallationDirectory: true
   artifactName: bapu-player-setup-${version}.${ext}
-  # 曲库在用户目录里，卸载时留着
-  deleteAppDataOnUninstall: false
 # 应用从这里找新版本
 publish:
   provider: github

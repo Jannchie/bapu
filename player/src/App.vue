@@ -31,7 +31,9 @@ const fail = (e: unknown) =>
 
 const refresh = async () => {
   try {
-    songs.value = await api.songs()
+    const next = await api.songs()
+    // 多半没变，不用重排整棵树
+    if (JSON.stringify(next) !== JSON.stringify(songs.value)) songs.value = next
   } catch (e) {
     fail(e)
   }
@@ -88,10 +90,9 @@ function onPick() {
   if (files.length) add(files)
 }
 function onHash() {
-  const id = hashId()
-  if (id === selected.value) return
-  open(id)
-  if (id && !songs.value.some(s => s.id === id)) refresh() // 桌面应用刚加进来的
+  if (hashId() === selected.value) return
+  open(hashId())
+  refresh() // 可能是桌面应用刚加进来的
 }
 
 onMounted(() => {
@@ -152,7 +153,7 @@ onBeforeUnmount(() => {
 <style scoped>
 /* 桌面应用的标题栏占住最上面一条，名字和配色按钮也在那里，侧栏就不用再放一遍（窄窗口的抽屉里还有） */
 .shell--desktop {
-  top: 2.5rem;
+  top: var(--title-bar-h);
 }
 
 @media (min-width: 768px) {

@@ -1,14 +1,14 @@
 import { mkdir, readFile, stat } from 'node:fs/promises'
-import { basename, extname, join, resolve } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { app, BrowserWindow, dialog, ipcMain, type IpcMainEvent, type IpcMainInvokeEvent, Menu, protocol, screen, shell } from 'electron'
-import { createHandler, type Handler } from '../../player/server/app.ts'
-import { Library } from '../../player/server/library.ts'
-import type { Command } from '../../player/src/desktop.ts'
-import { SCORE_SUFFIXES } from '../../player/src/song.ts'
+import { createHandler, type Handler } from 'bapu-player/server/app'
+import { Library } from 'bapu-player/server/library'
+import type { Command } from 'bapu-player/desktop'
+import { SCORE_SUFFIXES } from 'bapu-player/song'
 import { readSettings, writeSettings } from './settings.ts'
 import { Updater } from './updater.ts'
 
-/** 标题栏的高度，和 player/src/components/TitleBar.vue 里的一样 */
+/** 标题栏的高度，和 player/src/style.css 的 --title-bar-h 一样 */
 const TITLE_BAR = 40
 /** 页面的地址。用自己的协议，不在本机开端口；地址固定，页面记在 localStorage 里的设置才留得住 */
 const ORIGIN = 'bapu://player'
@@ -39,29 +39,27 @@ const pageOf = (id = '') => `${ORIGIN}/${id && `#${id}`}`
 
 /** 命令行里的文件：双击谱、把谱拖到图标上都是这样传进来的 */
 async function filesIn(argv: string[], cwd: string): Promise<string[]> {
-  const paths = argv.slice(1).filter(a => !a.startsWith('-')).map(a => resolve(cwd, a))
-  const files = await Promise.all(paths.map(async p => (await stat(p).catch(() => null))?.isFile() && extname(p) !== '.js'))
-  return paths.filter((_, i) => files[i])
+  const files: string[] = []
+  for (const arg of argv.slice(1)) {
+    const path = resolve(cwd, arg)
+    if (!arg.startsWith('-') && (await stat(path).catch(() => null))?.isFile()) files.push(path)
+  }
+  return files
 }
 
-/** 加进曲库，返回最后一份的 id */
-async function add(files: string[]): Promise<string | undefined> {
-  let last: string | undefined
+/** 加进曲库，打开最后一份；还没有窗口就开一个 */
+async function open(files: string[]) {
+  let id: string | undefined
   for (const file of files) {
     try {
-      last = await library.add(basename(file), await readFile(file))
+      id = await library.add(basename(file), await readFile(file))
     } catch (e) {
       dialog.showErrorBox(`打不开 ${basename(file)}`, (e as Error).message)
     }
   }
-  return last
-}
-
-async function open(files: string[]) {
-  const id = await add(files)
-  if (!win) return void createWindow(id)
+  if (!win) createWindow(id)
   // 只换 #，页面不重新加载
-  if (id) await win.loadURL(pageOf(id))
+  else if (id) await win.loadURL(pageOf(id))
 }
 
 async function pickScores() {
@@ -198,7 +196,6 @@ else {
     updater = new Updater(update => win?.webContents.send('update', update))
     listen()
     bindKeys()
-    const id = await add(await filesIn(process.argv, process.cwd()))
-    createWindow(id)
+    await open(await filesIn(process.argv, process.cwd()))
   })
 }

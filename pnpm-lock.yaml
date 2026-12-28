@@ -13,6 +13,9 @@ importers:
       '@types/node':
         specifier: ^24.19.0
         version: 24.19.0
+      bapu-player:
+        specifier: workspace:*
+        version: link:../player
       electron:
         specifier: ^45.8.2
         version: 45.8.2

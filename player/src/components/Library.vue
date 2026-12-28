@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { RButton, RSidebar, RTree, type TreeNode } from '@roku-ui/vue'
 import { computed, ref, watch } from 'vue'
-import { cycleScheme, schemeMode } from '../scheme'
+import SchemeButton from './SchemeButton.vue'
 
 /** 曲库里的一首。还在处理的（扒谱）带进度 */
 interface Item { id: string; title: string; collection?: string; state?: string; progress?: number }
@@ -42,13 +42,6 @@ const nodes = computed(() => {
 })
 const expanded = ref<string[]>(JSON.parse(localStorage.getItem('bapu.folders') ?? '[]'))
 watch(expanded, v => localStorage.setItem('bapu.folders', JSON.stringify(v)))
-
-const schemeIcon = computed(() =>
-  schemeMode.value === 'system' ? 'i-jannchie-monitor' : schemeMode.value === 'light' ? 'i-jannchie-sun' : 'i-jannchie-moon',
-)
-const schemeLabel = computed(() =>
-  schemeMode.value === 'system' ? '配色：跟随系统' : schemeMode.value === 'light' ? '配色：浅色' : '配色：深色',
-)
 </script>
 
 <template>
@@ -56,7 +49,7 @@ const schemeLabel = computed(() =>
     <template #header>
       <span class="page-title">{{ name }}</span>
       <div class="ml-auto flex items-center">
-        <RButton :icon="schemeIcon" :label="schemeLabel" size="sm" @click="cycleScheme()" />
+        <SchemeButton />
         <RButton v-if="collapsible" class="max-md:hidden" icon="i-jannchie-panel-left-close" label="收起曲库" size="sm" @click="emit('collapse')" />
       </div>
     </template>

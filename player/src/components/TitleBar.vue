@@ -2,9 +2,10 @@
 import { type MenuItem, RButton, useMenu, useToast } from '@roku-ui/vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import type { Command, Desktop, Update } from '../desktop'
-import { cycleScheme, scheme, schemeMode } from '../scheme'
+import { scheme } from '../scheme'
+import SchemeButton from './SchemeButton.vue'
 
-// 桌面应用的标题栏：和侧栏、播放栏同一个底色，右边留给系统的窗口按钮。高度和 desktop/src/main.ts 的 TITLE_BAR 一样
+// 桌面应用的标题栏：和侧栏、播放栏同一个底色，右边留给系统的窗口按钮。高度是 style.css 的 --title-bar-h
 const props = defineProps<{ desktop: Desktop }>()
 
 const menu = useMenu()
@@ -58,13 +59,6 @@ function openMenu(e: MouseEvent) {
   ])
 }
 
-const schemeIcon = computed(() =>
-  schemeMode.value === 'system' ? 'i-jannchie-monitor' : schemeMode.value === 'light' ? 'i-jannchie-sun' : 'i-jannchie-moon',
-)
-const schemeLabel = computed(() =>
-  schemeMode.value === 'system' ? '配色：跟随系统' : schemeMode.value === 'light' ? '配色：浅色' : '配色：深色',
-)
-
 /** token 是 oklch 的，窗口按钮只认 #rrggbb：画一个点读回来 */
 function hex(color: string) {
   const g = new OffscreenCanvas(1, 1).getContext('2d')!
@@ -89,14 +83,14 @@ onMounted(async () => {
 <template>
   <!-- 菜单开着时不能拖窗口：拖动区收不到点击，菜单就关不掉 -->
   <header class="title-bar" :class="{ 'title-bar--still': menu.request.value, 'title-bar--full': full }">
-    <button type="button" class="title-bar__app" aria-haspopup="menu" :aria-expanded="!!menu.request.value" @click="openMenu">
+    <RButton class="title-bar__app" variant="ghost" size="sm" aria-haspopup="menu" :aria-expanded="!!menu.request.value" @click="openMenu">
       <img src="/favicon.svg" alt="" width="18" height="18">
       曲谱
-      <span class="i-jannchie-chevron-down" aria-hidden="true" />
-    </button>
+      <span class="i-jannchie-chevron-down text-xs text-text-3" aria-hidden="true" />
+    </RButton>
     <div class="title-bar__end">
       <RButton v-if="update.state === 'ready'" size="sm" icon="i-jannchie-refresh" @click="run('install-update')">重启并更新到 <span class="num">{{ update.version }}</span></RButton>
-      <RButton :icon="schemeIcon" :label="schemeLabel" size="sm" @click="cycleScheme()" />
+      <SchemeButton />
     </div>
   </header>
 </template>
@@ -108,7 +102,7 @@ onMounted(async () => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 2.5rem;
+  height: var(--title-bar-h);
   /* 右边是系统的窗口按钮 */
   padding: 0 calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 0.5rem) 0 0.5rem;
   user-select: none;
@@ -130,27 +124,11 @@ onMounted(async () => {
 }
 
 .title-bar__app {
-  display: flex;
-  gap: 0.5rem;
-  align-items: center;
-  height: 1.75rem;
-  padding: 0 0.5rem;
-  font: inherit;
-  font-size: 0.8125rem;
-  font-weight: 500;
   color: var(--text);
-  background: none;
-  border: 0;
-  border-radius: var(--radius-md);
 }
 
-.title-bar__app:is(:hover, [aria-expanded='true']) {
+.title-bar__app[aria-expanded='true'] {
   background: var(--fill-hover);
-}
-
-.title-bar__app [class^='i-'] {
-  font-size: 0.75rem;
-  color: var(--text-3);
 }
 
 .title-bar__end {

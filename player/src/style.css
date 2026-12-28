@@ -4,6 +4,9 @@
  */
 
 :root {
+  /* 桌面应用的标题栏，和 desktop/src/main.ts 的 TITLE_BAR 一样高 */
+  --title-bar-h: 2.5rem;
+
   /* 播放到的小节：图形里的蓝 */
   --now: var(--info);
   --now-soft: var(--info-soft);

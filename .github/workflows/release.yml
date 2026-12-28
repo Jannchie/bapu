@@ -30,7 +30,7 @@ jobs:
         with:
           node-version: 24
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter bapu-player test
+      - run: pnpm -r test
       - run: pnpm --filter bapu-desktop dist -c.extraMetadata.version="${GITHUB_REF_NAME#v}"
       - name: 写更新说明
         run: node desktop/release-notes.ts "$GITHUB_REF_NAME" > notes.md && cat notes.md
