@@ -63,7 +63,7 @@ uv run bapu-check <任务 id>                 # 每个声部列最可疑的 12 �
 uv run bapu-check <任务 id> --part vocals   # 只看一个声部；--json 输出全部，--raw 核对另一份转写结果
 ```
 
-人声、贝斯对照 CREPE 音高曲线，吉他和关联了原曲的 MIDI 对照 basic-pitch；钢琴和「其他」扒的时候用的就是 basic-pitch，不核对。
+人声、贝斯对照 CREPE 音高曲线，吉他和关联了原曲的 MIDI 对照 basic-pitch；钢琴和「其他」扒的时候用的就是 basic-pitch，不核对。没有冲突不等于正确，MIDI 尤其如此：它可能本来就是模型扒的，拿 basic-pitch 去核对 basic-pitch 扒的 MIDI，自然处处对得上。所以 MIDI 只看「对不上」的地方。
 
 首次运行会下载模型权重：SOME 约 435MB 放在 `~/.cache/bapu/some/`；分轨模型放在 `~/.cache/bapu/separator/`（`BS-Roformer-SW.ckpt` 与 `bs_roformer_karaoke_frazer_becruily.ckpt`，由 audio-separator 下载），beat_this 约 80MB 放在 `~/.cache/torch/hub/checkpoints/`。下载卡住时可以用 curl 手动放进对应目录，文件名见报错信息。
 

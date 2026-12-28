@@ -325,6 +325,11 @@ class Arrangement:
     def lead(self) -> PartSpec:
         return SOLO if self.source_id else MELODY
 
+    @property
+    def bar_times(self) -> list[float]:
+        """每小节的起点（秒），最后多一个：曲子的结尾"""
+        return [b.time for b in self.bars] + [self.raw["duration"]]
+
     def marks(self, part: str) -> dict[int, Note]:
         """单音声部每个音的奏法：起始 tick → 音符"""
         return score.line_marks(self.parts.get(part, []), self.lines[part], self.grid)
@@ -641,12 +646,16 @@ def with_edits(raw: dict, edits: dict[str, list[dict]]) -> dict:
     return {**raw, "parts": {**raw["parts"], **edits}, "detail": detail, "midi_edited": True}
 
 
+def stored_raw(out_dir: str | Path) -> dict:
+    """raw.json 原样，不套手改、歌词和奏法。要改 raw.json 再写回去时用它，别的地方用 load_raw"""
+    return json.loads((Path(out_dir) / "raw.json").read_text(encoding="utf-8"))
+
+
 def load_raw(out_dir: str | Path, edits: bool = True) -> dict:
     """读 raw.json；edits 时手改的声部换进去；有对齐好的歌词时修正旋律、挂上字（见 with_lyrics）；
-    最后给旋律标奏法（见 with_articulation）。读 raw.json 都走这里"""
-    raw = json.loads((Path(out_dir) / "raw.json").read_text(encoding="utf-8"))
+    最后给旋律标奏法（见 with_articulation）。读转写结果都走这里"""
     ed = read_edits(out_dir) if edits else {}
-    return with_articulation(with_lyrics(with_edits(raw, ed), out_dir, set(ed)), out_dir)
+    return with_articulation(with_lyrics(with_edits(stored_raw(out_dir), ed), out_dir, set(ed)), out_dir)
 
 
 def _mono(notes: list[dict]) -> list[dict]:

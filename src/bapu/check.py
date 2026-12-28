@@ -3,7 +3,8 @@
 依据要和转写用的模型不同才有意义：
   人声、贝斯      分轨的音高曲线（CREPE；「保留经过音」已经用它校正过，那样扒的核对会偏松）。谱上写的（量化后的）每个音，对应的时间里唱的是不是这个音高；唱了谱上没有的也报
   吉他、MIDI 声部  basic-pitch 逐帧的音高概率。谱上每个音起音那一刻，这个音高有没有在响
-  钢琴、其他      扒的时候用的就是 basic-pitch，拿它核对等于自己查自己，不核对（从 MIDI 导入的可以）
+  钢琴、其他      扒的时候用的就是 basic-pitch，拿它核对等于自己查自己，不核对
+MIDI 不是标准答案：它可能就是模型（甚至 basic-pitch）扒出来的，对得上说明不了什么，只有对不上算线索。
 整个声部都对不上时标 unreliable：要么扒错了，要么这种音色两个模型都听不准，逐小节看没有意义。
 
 门槛和准确度见 scripts/eval_check.py。没报的小节不等于对：起止时间、尾音、节奏写法、和弦名都查不出。
@@ -21,7 +22,7 @@ import librosa
 import numpy as np
 
 from . import audio, melody, pipeline, poly, separate
-from .jobs import JOBS, audio_dir, read_meta
+from .jobs import audio_dir, find_job, read_meta
 
 Written = tuple[float, float, int]  # 谱上的一个音：起、止（秒）、音高
 
@@ -218,16 +219,16 @@ def written(arr: pipeline.Arrangement, part: str) -> list[Written]:
     return [(n.onset, n.offset, n.pitch) for n in arr.parts[part]]
 
 
-def check(job: Path, raw_file: Path | None = None, only: str | None = None) -> dict:
-    """核对一个任务。raw_file：换成另一次转写的结果（raw.json 的格式）来核对，不动任务里的"""
+def check(job: Path, raw: dict | None = None, only: str | None = None) -> dict:
+    """核对一个任务。raw：换成另一份转写结果（raw.json 的格式）来核对，不动任务里的"""
     source = audio_dir(job)
     if source is None:
         raise ValueError("没有关联原曲，没法核对")
     opts = pipeline.options_of(read_meta(job))
-    raw = json.loads(raw_file.read_text(encoding="utf-8")) if raw_file else pipeline.load_raw(job)
+    raw = raw or pipeline.load_raw(job)
     arr = pipeline.compute(raw, opts)
     rec, midi = Recording(source), "midi_tracks" in raw
-    times = [b.time for b in arr.bars] + [raw["duration"]]
+    times = arr.bar_times
 
     out = []
     specs = {p.id: p for p in pipeline.source_specs(raw)}
@@ -259,7 +260,7 @@ def check(job: Path, raw_file: Path | None = None, only: str | None = None) -> d
             continue
         entry |= {"right": round(right, 3), "lag": lag, "unreliable": right < LEAST_RIGHT,
                   "bars": by_bar(issues, [t + lag for t in times], [b.beats for b in arr.bars])}
-    return {"title": arr.title, "bars": len(arr.bars), "parts": out}
+    return {"title": arr.title, "bars": len(arr.bars), "midi": midi, "parts": out}
 
 
 def by_bar(issues: list[Issue], times: list[float], beats: list[int]) -> list[dict]:
@@ -303,12 +304,17 @@ def describe(issue: dict) -> str:
 def text(report: dict, top: int, *, detail: bool = False) -> str:
     """给人和 LLM 看的。每个声部最多列最可疑的 top 小节；不可信的声部只有 detail 才列"""
     lines = [f"{report['title']}，{report['bars']} 小节"]
+    if report["midi"]:
+        lines.append("这份谱来自 MIDI。如果它本来就是模型扒的，「对得上」不能说明正确，只有「对不上」算线索")
     for p in report["parts"]:
         head = f"\n{p['label']}（{p['id']}）"
         if "skipped" in p:
             lines.append(f"{head}：未核对，{p['skipped']}")
             continue
-        state = "对不上的太多：要么整个扒错了，该换方法重扒，要么这种音色听不准" if p["unreliable"] else f"{len(p['bars'])} 小节可疑" if p["bars"] else "没发现问题"
+        if p["unreliable"]:
+            state = "对不上的太多：要么整个扒错了，要么速度或编配和录音不同，要么这种音色听不准"
+        else:
+            state = f"{len(p['bars'])} 小节可疑" if p["bars"] else "没有和录音冲突的地方"
         lines.append(f"{head}：{p['notes']} 个音，对得上 {p['right']:.0%}，{state}")
         if p["unreliable"] and not detail:
             continue
@@ -331,11 +337,9 @@ def main() -> None:
     parser.add_argument("--top", type=int, default=12, help="每个声部最多列几小节，0 是全部")
     parser.add_argument("--json", action="store_true", help="输出 JSON，含全部小节")
     args = parser.parse_args()
-    job = JOBS / args.job if (JOBS / args.job).is_dir() else Path(args.job)
-    if not (job / "raw.json").is_file():
-        sys.exit(f"没有这个任务，或者还没扒完：{args.job}")
+    job = find_job(args.job)
     try:
-        report = check(job, args.raw, args.part)
+        report = check(job, json.loads(args.raw.read_text(encoding="utf-8")) if args.raw else None, args.part)
     except ValueError as e:
         sys.exit(str(e))
     print(json.dumps(report, ensure_ascii=False, indent=1) if args.json else text(report, args.top or 10**6, detail=bool(args.part)))

@@ -121,9 +121,10 @@ def yaoban() -> None:
     for job, old in (("bb9f0295f79d", "climax"), ("ccb9669096d9", "full")):
         d, path = JOBS / job, ROOT / f"out/yaoban-backup/{old}_raw.json"
         opts = pipeline.options_of(read_meta(d))
-        before, after = (pipeline.compute(r, opts) for r in (json.loads(path.read_text(encoding="utf-8")), pipeline.load_raw(d)))
-        times = [b.time for b in before.bars] + [before.raw["duration"]]
-        report = check.check(d, path, "vocals")["parts"][0]
+        old_raw = json.loads(path.read_text(encoding="utf-8"))
+        before, after = (pipeline.compute(r, opts) for r in (old_raw, pipeline.load_raw(d)))
+        times = before.bar_times
+        report = check.check(d, old_raw, "vocals")["parts"][0]
         score(f"耀斑 {old}", mask(report["bars"], len(before.bars)), differs(check.written(after, "vocals"), check.written(before, "vocals"), times))
 
 
