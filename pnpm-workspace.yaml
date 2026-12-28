@@ -1,3 +1,6 @@
 packages:
   - player
   - web
+  - desktop
+onlyBuiltDependencies:
+  - electron

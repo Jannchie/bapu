@@ -2,8 +2,10 @@
 import { RButton, RConfirmHost, RMenuHost, RResizeHandle, RToastHost, useConfirm, useSidebar, useToast } from '@roku-ui/vue'
 import { defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { api } from './api'
+import { desktop } from './desktop'
 import DropVeil from './components/DropVeil.vue'
 import Library from './components/Library.vue'
+import TitleBar from './components/TitleBar.vue'
 import { type OpenScore, SCORE_SUFFIXES, type SongItem } from './song'
 
 // alphaTab 有一兆多，先让曲库显示出来
@@ -86,19 +88,28 @@ function onPick() {
   if (files.length) add(files)
 }
 function onHash() {
-  if (hashId() !== selected.value) open(hashId())
+  const id = hashId()
+  if (id === selected.value) return
+  open(id)
+  if (id && !songs.value.some(s => s.id === id)) refresh() // 桌面应用刚加进来的
 }
 
 onMounted(() => {
   refresh()
   open(selected.value)
   window.addEventListener('hashchange', onHash)
+  // 扒谱脚本随时会往曲库里放新的，切回来时看一眼
+  window.addEventListener('focus', refresh)
 })
-onBeforeUnmount(() => window.removeEventListener('hashchange', onHash))
+onBeforeUnmount(() => {
+  window.removeEventListener('hashchange', onHash)
+  window.removeEventListener('focus', refresh)
+})
 </script>
 
 <template>
-  <div class="shell" :style="{ '--sidebar-w': `${sideWidth}px` }" @dragover.prevent="dragging = true" @dragleave.self="dragging = false" @drop.prevent="onDrop">
+  <TitleBar v-if="desktop" :desktop="desktop" />
+  <div class="shell" :class="{ 'shell--desktop': desktop }" :style="{ '--sidebar-w': `${sideWidth}px` }" @dragover.prevent="dragging = true" @dragleave.self="dragging = false" @drop.prevent="onDrop">
     <Library name="曲谱" add-label="添加乐谱" :jobs="songs" :selected="selected" :uploading="adding" @select="open" @remove="remove" @upload="input?.click()" />
     <RResizeHandle v-model="sideWidth" label="曲库宽度" :min="200" :max="400" storage-key="bapu.sideWidth" />
 
@@ -137,3 +148,24 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', onHash))
   <RMenuHost />
   <RConfirmHost confirm-label="确定" cancel-label="取消" />
 </template>
+
+<style scoped>
+/* 桌面应用的标题栏占住最上面一条，名字和配色按钮也在那里，侧栏就不用再放一遍（窄窗口的抽屉里还有） */
+.shell--desktop {
+  top: 2.5rem;
+}
+
+@media (min-width: 768px) {
+  .shell--desktop :deep(.shell__head) {
+    display: none;
+  }
+
+  .shell--desktop :deep(.shell__panel) {
+    margin-top: 0;
+  }
+
+  .shell--desktop :deep(.shell__scroll) {
+    padding-top: 0;
+  }
+}
+</style>

@@ -14,6 +14,7 @@
 | 目录 | 做什么 | 需要 |
 |---|---|---|
 | `player/` | **播放器**：曲库、谱面、指板、移位、跟着录音播放 | Node 22.18 以上 |
+| `desktop/` | **桌面应用**：把播放器装进 Electron，不含扒谱 | 同上 |
 | `src/bapu/`、`web/` | **扒谱**：分轨、转写、编排，和它的界面 | Python、最好有显卡 |
 
 ## 播放器
@@ -33,6 +34,27 @@ uv run bapu-publish <id>    # 指定几首，在播放器里移除过的也放�
 ```
 
 曲库里每首歌一个文件夹，`song.json` 写着曲名、谱和录音在哪、谱和录音怎么对上，格式见 `src/bapu/publish.py` 开头。Guitar Pro 文件和录音留在原处，不拷贝；在播放器里移除只是不再显示，文件不删。
+
+### 桌面应用
+
+```sh
+pnpm desktop                        # 直接打开，用仓库里的 out/library
+pnpm --filter bapu-desktop dist     # 打 Windows 安装包，在 desktop/release/
+```
+
+拖进窗口、左上角菜单“打开乐谱”、资源管理器右键“打开方式”都能打开谱。装好的应用默认用自己的空曲库，在左上角菜单“选择曲库文件夹”里换成 `out/library` 就能看到扒好的歌；`bapu-publish` 放进新歌后，切回窗口就会出现。安装包没有签名，第一次安装时 Windows 会提示来源未知。
+
+装好的应用打开时和之后每 6 小时查一次 [Releases](https://github.com/Jannchie/bapu/releases)，在后台下好新版本，标题栏上出现“重启并更新”；不点就在退出时装。
+
+发版只要推一个标签，版本号以标签为准，GitHub Actions 会测试、打包、写更新说明并发布：
+
+```sh
+git tag v1.2.3 && git push origin v1.2.3
+```
+
+图标的原稿在 `desktop/build/svg/`，改了要重新做成 `icon.ico`、`score.ico`（16 用 16 的那张，24、32 用 32 的，其余用 256 的）。
+
+### 开发
 
 开发时 `pnpm player` 开着，另开 `pnpm --filter bapu-player dev`（5174 端口）。`pnpm --filter bapu-player test` 测试服务。
 

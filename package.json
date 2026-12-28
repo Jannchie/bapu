@@ -2,8 +2,10 @@
   "name": "bapu",
   "private": true,
   "type": "module",
+  "packageManager": "pnpm@10.30.1",
   "scripts": {
     "build": "pnpm -r build",
-    "player": "pnpm --filter bapu-player start"
+    "player": "pnpm --filter bapu-player start",
+    "desktop": "pnpm --filter bapu-player build && pnpm --filter bapu-desktop start"
   }
 }
