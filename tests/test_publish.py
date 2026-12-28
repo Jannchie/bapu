@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+import pytest
 from test_pdf_score import draw
 
 from bapu.publish import beat_times, publish
@@ -21,13 +22,15 @@ def song(root: Path, name: str) -> dict:
     return json.loads((root / "lib" / name / "song.json").read_text(encoding="utf-8"))
 
 
-def test_pdf_becomes_alphatex(tmp_path: Path) -> None:
+def test_pdf_becomes_alphatex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     data = draw([(0, 5, 60), (0, 7, 120), (0, 8, 180), (0, 5, 240)], [60, 120, 180, 240])
     d = job(tmp_path, "a", {"filename": "solo.pdf", "title": "solo", "collection": "套"}, solo__pdf=data)
     assert publish(d, tmp_path / "lib") == "added"
     s = song(tmp_path, "a")
     assert (s["title"], s["collection"], s["score"]) == ("solo", "套", "score.alphatex")
     assert "5.1" in (tmp_path / "lib" / "a" / "score.alphatex").read_text(encoding="utf-8")
+    # PDF 没变就不重读
+    monkeypatch.setattr("bapu.publish.read_pdf", lambda _: pytest.fail("又读了一遍 PDF"))
     assert publish(d, tmp_path / "lib") == "same"
 
 

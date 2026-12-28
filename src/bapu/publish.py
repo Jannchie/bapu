@@ -4,25 +4,28 @@
   title       曲名
   collection  放在哪个文件夹里，用 / 分层；空的在最上面
   added       什么时候加的（毫秒），最近的排在前面
-  score       谱，Guitar Pro 或 alphaTex 文件
+  score       谱，Guitar Pro 或 alphaTex 文件。有短名是 solo 的轨（扒谱排出的主音吉他）时默认打开它
   warnings    [{bar, text}] 转换时没通过核对的小节
-  audio       [{id, label, file, offset, scale}] 能跟着谱放的录音，谱上第 t 秒在录音的 offset + t × scale 秒，offset 为 null 是没对齐。
-              速度忽快忽慢的录音另有 beats：按演奏顺序每个小节各拍的起点（秒），每小节最后多一个终点
+  audio       [{id, label, file, …}] 能跟着谱放的录音，和谱怎么对上有两种写法，都没有就是没对齐：
+              offset、scale：谱上第 t 秒在录音的 offset + t × scale 秒
+              beats：录音忽快忽慢时，按演奏顺序每个小节各拍的起点（秒），每小节最后多一个终点
+  made_from   谱是从哪一版 PDF、用哪一版转换程序转来的，没变就不重转。播放器不看
   removed     在播放器里删掉了，不再放回去
 文件路径相对这个文件夹，也可以是绝对路径（谱和录音留在原处，不拷贝）。同一首再放一次就是更新。
 """
 
 import argparse
+import hashlib
 import json
+from functools import cache
 from pathlib import Path
 
+from . import pdf_score
+from .jobs import GUITAR_PRO, JOBS, ROOT, audio_dir, read_meta
 from .pdf_score import PdfScoreError, read_pdf, to_alphatex
 
-ROOT = Path(__file__).resolve().parents[2]
-JOBS = ROOT / "out" / "jobs"
 LIBRARY = ROOT / "out" / "library"
 SCORE = "score.alphatex"
-GUITAR_PRO = {".gp", ".gp3", ".gp4", ".gp5", ".gpx"}
 
 
 def beat_times(analysis: dict) -> list[list[float]]:
@@ -39,31 +42,34 @@ def beat_times(analysis: dict) -> list[list[float]]:
     return out
 
 
-def _recording(meta: dict, job: Path, analysis: dict) -> list[dict]:
+def _recording(job: Path, analysis: dict) -> list[dict]:
     """原曲：扒的那条录音，或给 MIDI 关联的"""
-    if job.joinpath(meta["filename"]).suffix.lower() in {".mid", ".midi"}:
-        if not meta.get("audio_job"):
-            return []
-        job = job.parent / meta["audio_job"]
-        if not (job / "meta.json").is_file():
-            return []
-        meta = json.loads((job / "meta.json").read_text(encoding="utf-8"))
-    path = (job / meta["filename"]).resolve()
-    if not path.is_file():
+    source = audio_dir(job)
+    path = source and (source / read_meta(source)["filename"]).resolve()
+    if not path or not path.is_file():
         return []
-    return [{"id": "source", "label": "原曲", "file": path.as_posix(), "offset": None, "scale": 1, "beats": beat_times(analysis)}]
+    return [{"id": "source", "label": "原曲", "file": path.as_posix(), "beats": beat_times(analysis)}]
 
 
-def song_of(job: Path) -> tuple[dict, str | None] | None:
-    """一个任务对应的 song.json 和要写的 alphaTex（谱留在原处时没有）。还没扒完的是 None"""
-    meta = json.loads((job / "meta.json").read_text(encoding="utf-8"))
+@cache
+def _reader() -> str:
+    return hashlib.sha1(Path(pdf_score.__file__).read_bytes()).hexdigest()[:12]
+
+
+def song_of(job: Path, known: dict) -> tuple[dict, str | None] | None:
+    """一个任务对应的 song.json 和要写的 alphaTex（谱留在原处或没变时没有）。known 是曲库里现在的。还没扒完的是 None"""
+    meta = read_meta(job)
     source = job / meta["filename"]
     song = {"title": meta.get("title") or source.stem, "collection": meta.get("collection", ""),
-            "added": int(job.stat().st_mtime * 1000), "score": SCORE, "warnings": [], "audio": meta.get("audio", [])}
+            "added": known.get("added", int(job.stat().st_mtime * 1000)), "score": SCORE, "warnings": [], "audio": meta.get("audio", [])}
     suffix = source.suffix.lower()
     if suffix in GUITAR_PRO:
         return {**song, "score": source.resolve().as_posix()}, None
     if suffix == ".pdf":
+        stat = source.stat()
+        song["made_from"] = f"{stat.st_size}-{stat.st_mtime_ns}-{_reader()}"
+        if known.get("made_from") == song["made_from"]:
+            return {**song, "warnings": known["warnings"]}, None
         pdf = read_pdf(source.read_bytes())
         return {**song, "warnings": pdf.warnings}, to_alphatex(pdf)
     if not (job / "analysis.json").is_file():
@@ -71,7 +77,7 @@ def song_of(job: Path) -> tuple[dict, str | None] | None:
     analysis = json.loads((job / "analysis.json").read_text(encoding="utf-8"))
     if not analysis.get("alphatex"):
         return None
-    return {**song, "audio": _recording(meta, job, analysis)}, analysis["alphatex"]
+    return {**song, "audio": _recording(job, analysis)}, analysis["alphatex"]
 
 
 def _write(path: Path, text: str) -> bool:
@@ -88,18 +94,16 @@ def _write(path: Path, text: str) -> bool:
 def publish(job: Path, library: Path, *, restore: bool = False) -> str:
     """放进曲库，返回结果：added、updated、same、removed（在播放器里删过，restore 时放回去）、skipped（没有谱）"""
     target = library / job.name / "song.json"
-    known = json.loads(target.read_text(encoding="utf-8")) if target.is_file() else None
-    if known and known.get("removed") and not restore:
+    known = json.loads(target.read_text(encoding="utf-8")) if target.is_file() else {}
+    if known.get("removed") and not restore:
         return "removed"
-    made = song_of(job)
+    made = song_of(job, known)
     if made is None:
         return "skipped"
     song, tex = made
-    if known and "added" in known:
-        song["added"] = known["added"]
     changed = tex is not None and _write(target.with_name(SCORE), tex)
     changed |= _write(target, json.dumps(song, ensure_ascii=False, indent=1) + "\n")
-    return "added" if known is None else "updated" if changed else "same"
+    return "added" if not known else "updated" if changed else "same"
 
 
 def main() -> None:

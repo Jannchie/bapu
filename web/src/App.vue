@@ -8,6 +8,7 @@ import { api, prettyKey, type Analysis, type Download, type Job, type JobOptions
 import ChordChart from './components/ChordChart.vue'
 import DownloadMenu from './components/DownloadMenu.vue'
 import Inspector from './components/Inspector.vue'
+import DropVeil from 'bapu-player/components/DropVeil.vue'
 import Library from 'bapu-player/components/Library.vue'
 import LyricsMenu from './components/LyricsMenu.vue'
 import PianoRoll from './components/PianoRoll.vue'
@@ -410,7 +411,7 @@ function onPick() {
         </div>
 
         <div class="page-body">
-          <ScoreView v-if="view === 'score' && selected" :id="selected" :key="selected" :analysis="analysis" :busy="arranging"
+          <ScoreView v-if="view === 'score'" :id="selected" :key="selected" :analysis="analysis" :busy="arranging"
             :pins="job?.options?.string_overrides === undefined ? undefined : opts.string_overrides" @change="rearrange" />
           <ChordChart v-else-if="view === 'chords'" :analysis="analysis" :chord-mode="chordMode" />
           <PianoRoll v-else :analysis="analysis" :parts="parts" @edit="editPart" @reset="resetPart" />
@@ -464,7 +465,7 @@ function onPick() {
   </RDialog>
 
   <input ref="inputEl" type="file" accept="audio/*,.m4a,.mid,.midi,.gp,.gp3,.gp4,.gp5,.gpx,.pdf" hidden @change="onPick" />
-  <div v-if="dragging" class="veil"><span>松手打开</span></div>
+  <DropVeil v-if="dragging" />
 
   <RToastHost />
   <RMenuHost />
@@ -504,23 +505,6 @@ function onPick() {
 .facts dd {
   margin: 0;
   white-space: nowrap;
-}
-
-.veil {
-  position: fixed;
-  inset: 0;
-  z-index: var(--z-overlay);
-  display: grid;
-  place-items: center;
-  background: var(--scrim);
-  pointer-events: none;
-}
-
-.veil span {
-  padding: 1rem 1.5rem;
-  border-radius: var(--radius-lg);
-  background: var(--pop);
-  font-weight: 500;
 }
 
 /* 窄屏上页头折成好几行，粘在顶上会占掉大半个面板，谱面只剩一条缝 */

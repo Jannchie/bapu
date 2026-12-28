@@ -1,3 +1,4 @@
+import { bytes, json } from 'bapu-player/http'
 import type { BarWarning, ScoreAudio } from 'bapu-player/song'
 
 export interface ScoreEvent {
@@ -168,23 +169,6 @@ export interface ScoreInfo {
   tex: string | null
   warnings: BarWarning[]
   audio: ScoreAudio[]
-}
-
-async function json<T>(res: Response): Promise<T> {
-  if (!res.ok) {
-    let msg = res.statusText
-    try {
-      msg = (await res.json()).detail ?? msg
-    } catch {}
-    throw new Error(msg)
-  }
-  return res.json()
-}
-
-async function bytes(url: string): Promise<Uint8Array> {
-  const res = await fetch(url)
-  if (!res.ok) await json(res)
-  return new Uint8Array(await res.arrayBuffer())
 }
 
 export const api = {

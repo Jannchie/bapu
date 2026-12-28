@@ -2,6 +2,7 @@ import { reactive } from 'vue'
 import { Soundfont } from 'smplr'
 import SignalsmithStretch, { type StretchNode } from 'signalsmith-stretch'
 import { api, type Analysis, type AudioFile, type Part } from './api'
+import type { PitchShift } from 'bapu-player/shift'
 import { SmoothTime } from 'bapu-player/smooth'
 
 /**
@@ -104,9 +105,6 @@ function beatTime(beats: number[], pos: number): number {
   const i = Math.floor(pos)
   return beats[i] + (pos - i) * (beats[i + 1] - beats[i])
 }
-
-/** 谱上移了八度的声部，一个音该响什么音高。at 是它在谱上的位置（第几小节、小节内第几拍），没量化的声部没有 */
-export type PitchShift = (pitch: number, at?: { bar: number; beat: number }) => number
 
 /** 谱面上的音（量化后、连音线合并）换回秒，听到的就是谱上写的。 */
 function scoreNotes(a: Analysis, part: string, shift: PitchShift = p => p): MidiNote[] {
@@ -322,24 +320,31 @@ export class Engine {
       tracks.splice(index, 1)
       if (wasOn) this.applyPreset('midi')
     }
-    this.writeMidi(a)
+    this.writeMidi()
   }
 
   /** 旋律播谱面上写的音（量化后），听到的就是谱；其他声部播原始转写 */
-  private writeMidi(a: Analysis) {
+  private writeMidi(resume = true) {
+    const a = this.analysis
+    if (!a) return
     if (a.solo_source) this.midi.set(midiId('solo'), scoreNotes(a, 'solo', this.shifts.get('solo')))
     for (const p of this.parts) {
       const shift = this.shifts.get(p.id)
       this.midi.set(midiId(p.id), p.melody ? scoreNotes(a, p.id, shift) : rawNotes(p, shift))
     }
-    if (this.state.playing) this.seek(this.time())
+    if (resume && this.state.playing) this.seek(this.time())
   }
 
   /** 谱面上移了八度的声部（按声部 id），MIDI 跟着谱走 */
   setShifts(shifts: Map<string, PitchShift>) {
     if (!shifts.size && !this.shifts.size) return
     this.shifts = shifts
-    if (this.analysis && this.midi.size) this.writeMidi(this.analysis)
+    if (!this.midi.size) return
+    const sounding = () => JSON.stringify([...this.midi])
+    const before = sounding()
+    this.writeMidi(false)
+    // 音没变就不打断播放：换一份谱时 setAnalysis 已经接过一次了
+    if (this.state.playing && sounding() !== before) this.seek(this.time())
   }
 
   private presetTracks(p: Preset): string[] {

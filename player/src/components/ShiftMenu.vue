@@ -2,7 +2,7 @@
 import type * as alphaTab from '@coderline/alphatab'
 import { RPopover, RSegmented, RSelect } from '@roku-ui/vue'
 import { computed, ref } from 'vue'
-import { isShifted, type Octave, type Place, type Shift, type Shifts } from '../shift'
+import { isShifted, MARK, type Octave, type Place, type Shift, type Shifts } from '../shift'
 
 /** 移位：一轨升降八度、换个把位弹。两种谱面共用 */
 const props = defineProps<{
@@ -98,13 +98,13 @@ const fret = computed<string | null>({
   list-style: none;
 }
 
-/* 和谱上标出来的音一个颜色（shift.ts 的 MARK） */
+/* 和谱上标出来的音一个颜色 */
 .shift-menu__notes i {
   display: inline-block;
   width: 0.5rem;
   height: 0.5rem;
   margin-right: 0.375rem;
-  background: #d98200;
+  background: v-bind(MARK);
   border-radius: 50%;
 }
 </style>

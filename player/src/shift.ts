@@ -1,5 +1,5 @@
 import * as alphaTab from '@coderline/alphatab'
-import { ref } from 'vue'
+import { ref, shallowReactive } from 'vue'
 
 /**
  * 移位：把一轨升降八度，或者音高不变、换个把位弹。直接改 alphaTab 的谱（弦、品、颤音的音高），
@@ -22,16 +22,19 @@ export interface Shift { octave: Octave; place: Place }
 export const UNSHIFTED: Shift = { octave: 0, place: 'keep' }
 export const isShifted = (s: Shift) => s.octave !== 0 || s.place !== 'keep'
 
-/** 做不到的地方，谱上用颜色标出来 */
+/** 移了八度以后，一个音该响什么音高。at 是它在谱上的位置（第几小节、小节内第几拍），没量化的音没有 */
+export type PitchShift = (pitch: number, at?: { bar: number; beat: number }) => number
+
 export interface ShiftResult {
-  /** 移了就超出指板、留在原来八度的音有几个，和它们在哪（spotKey） */
+  /** 做不到的地方，谱上用颜色标出来：移了就超出指板、留在原来八度的音有几个 */
   kept: number
-  keptAt: Set<string>
   /** 两头没法在同一根弦上的击勾弦、滑音 */
   broken: number
+  /** 声音不从谱上来的（扒出来的声部）照它换音高，和谱一致。没移八度就没有 */
+  sound?: PitchShift
 }
 /** 第几小节、小节内第几 tick（一拍 960） */
-export const spotKey = (bar: number, tick: number) => `${bar}:${Math.round(tick)}`
+const spotKey = (bar: number, tick: number) => `${bar}:${Math.round(tick)}`
 
 /** 食指停在哪几品算这个把位 */
 const PLACES = { low: [1, 4], mid: [5, 9], high: [10, 15] } as const
@@ -65,7 +68,7 @@ const { HarmonicType, NoteSubElement, SlideInType, SlideOutType } = alphaTab.mod
 const NO_FINGER = -2
 
 /** 标做不到的地方，深浅两种纸上都看得清 */
-const MARK = '#d98200'
+export const MARK = '#d98200'
 
 interface Original { note: Note; string: number; fret: number; trill: number; left: Note['leftHandFinger']; style: Note['style'] }
 /** 原来的写法，每条谱表第一次移位时记下 */
@@ -73,12 +76,9 @@ const originals = new WeakMap<Staff, Original[]>()
 
 const notesOf = (staff: Staff) => staff.bars.flatMap(b => b.voices.flatMap(v => v.beats.flatMap(x => x.notes))).filter(n => n.isStringed)
 
-/** 移位后音高的范围（包括头尾）：空弦最低音到最高品。播放扒出来的声部时也按这个判断哪些音移得动 */
-export function rangeOfTrack(track: Track): [low: number, high: number] | null {
-  const staff = track.staves.find(s => s.isStringed)
-  if (!staff) return null
-  return [Math.min(...staff.tuning) + staff.capo, Math.max(...staff.tuning) + staff.capo + highestFret(staff)]
-}
+/** 移位后音高的范围（包括头尾）：空弦最低音到最高品 */
+const rangeOfStaff = (staff: Staff): [low: number, high: number] =>
+  [Math.min(...staff.tuning) + staff.capo, Math.max(...staff.tuning) + staff.capo + highestFret(staff)]
 function highestFret(staff: Staff) {
   const original = originals.get(staff)?.map(o => o.fret) ?? notesOf(staff).map(n => n.fret)
   return original.reduce((a, b) => Math.max(a, b), MAX_FRET - staff.capo)
@@ -86,6 +86,8 @@ function highestFret(staff: Staff) {
 
 /** 这一弦这一品 */
 interface Spot { string: number; fret: number }
+/** 要按的一个音。pin：只能在这个位置 */
+interface Press { pitch: number; pin: Spot | null; fretted: boolean; dead: boolean }
 interface Hold {
   /** 和 Slot.notes 一一对应 */
   spots: Spot[]
@@ -101,23 +103,32 @@ interface Slot {
   holds: Hold[]
 }
 
+/** 各轨改过几次。谱是原地改的，对象没换：照着谱算的东西（指板图）读它，才知道要重算 */
+const revisions = shallowReactive(new WeakMap<Track, number>())
+export const revisionOf = (track: Track) => revisions.get(track) ?? 0
+
 /** 一轨照 shift 重排。每次都从原来的写法算起 */
-export function applyShift(track: Track, shift: Shift): ShiftResult {
-  const result: ShiftResult = { kept: 0, keptAt: new Set(), broken: 0 }
+function applyShift(track: Track, shift: Shift): ShiftResult {
+  const result: ShiftResult = { kept: 0, broken: 0 }
+  const keptAt = new Set<string>()
   for (const staff of track.staves) {
     if (!staff.isStringed || staff.isPercussion) continue
     const known = originals.get(staff)
     if (known) restore(known)
     else if (!isShifted(shift)) continue
     else originals.set(staff, notesOf(staff).map(n => ({ note: n, string: n.string, fret: n.fret, trill: n.trillValue, left: n.leftHandFinger, style: n.style })))
-    if (isShifted(shift)) {
-      const { kept, keptAt, broken } = arrange(staff, shift)
-      result.kept += kept
-      keptAt.forEach(k => result.keptAt.add(k))
-      result.broken += broken
-    }
+    if (isShifted(shift)) arrange(staff, shift, result, keptAt)
     refresh(staff)
   }
+  const staff = track.staves.find(s => s.isStringed)
+  if (shift.octave && staff) {
+    const [low, high] = rangeOfStaff(staff)
+    result.sound = (pitch, at) => {
+      const to = pitch + shift.octave * 12
+      return (at ? keptAt.has(spotKey(at.bar, at.beat * 960)) : to < low || to > high) ? pitch : to
+    }
+  }
+  revisions.set(track, revisionOf(track) + 1)
   return result
 }
 
@@ -164,7 +175,8 @@ function linksOf(n: Note): { to: Note; tie: boolean }[] {
   return links
 }
 
-function arrange(staff: Staff, { octave, place }: Shift): ShiftResult {
+/** 重排一条谱表，做不到的记进 result 和 keptAt（留在原来八度的音在哪，spotKey） */
+function arrange(staff: Staff, { octave, place }: Shift, result: ShiftResult, keptAt: Set<string>) {
   const tuning = (string: number) => staff.tuning[staff.tuning.length - string]
   const maxFret = highestFret(staff)
   const slots = slotsOf(staff)
@@ -193,10 +205,11 @@ function arrange(staff: Staff, { octave, place }: Shift): ShiftResult {
 
   const memo = new Map<string, Hold[]>()
   const holdsOf = (slot: Slot): Hold[] => {
-    const key = slot.notes.map(n => (isPinned(n) ? `x${from.get(n)!.string}.${from.get(n)!.fret}` : `${pitch(n)}${needsFret(n) ? 'f' : ''}`)).join()
+    const presses = slot.notes.map((n): Press => ({ pitch: pitch(n), pin: isPinned(n) ? from.get(n)! : null, fretted: needsFret(n), dead: n.isDead }))
+    const key = JSON.stringify(presses)
     let holds = memo.get(key)
     if (!holds) {
-      holds = enumerate(slot.notes.map(n => (isPinned(n) ? from.get(n)! : null)), slot.notes.map(pitch), slot.notes.map(needsFret), staff.tuning, maxFret, slot.notes.map(n => n.isDead))
+      holds = enumerate(presses, staff.tuning, maxFret)
       memo.set(key, holds)
     }
     // 原来的按法（整体移八度就是同一根弦上高、低 12 品）总算一种，原谱跨得很大的和弦也就一定排得下
@@ -204,9 +217,9 @@ function arrange(staff: Staff, { octave, place }: Shift): ShiftResult {
       const s = from.get(n)!
       return { string: s.string, fret: isPinned(n) || kept.has(n) ? s.fret : s.fret + octave * 12 }
     })
-    if (same.some((s, i) => s.fret < 0 || s.fret > maxFret || (!s.fret && octave && needsFret(slot.notes[i])))) return holds
+    if (same.some((s, i) => s.fret < 0 || s.fret > maxFret || (!s.fret && octave && presses[i].fretted))) return holds
     if (holds.some(h => h.spots.every((s, i) => s.string === same[i].string && s.fret === same[i].fret))) return holds
-    return [...holds, holdOf(same, slot.notes.map(pitch), slot.notes.map(n => n.isDead))]
+    return [...holds, holdOf(same, presses)]
   }
   // 移完按不出来的和弦整个留在原来的八度；连着它的音也跟着留，所以要重算到没有新的为止
   for (;;) {
@@ -237,11 +250,9 @@ function arrange(staff: Staff, { octave, place }: Shift): ShiftResult {
   const broken = notes.filter(n => links.get(n)!.some(l => l.to.string !== n.string))
   const stayed = octave ? [...kept].filter(n => !n.isDead) : []
   for (const n of [...broken, ...stayed]) mark(n)
-  return {
-    kept: stayed.filter(n => !n.isTieDestination).length,
-    keptAt: new Set(stayed.map(n => spotKey(n.beat.voice.bar.index, n.beat.playbackStart))),
-    broken: broken.length,
-  }
+  for (const n of stayed) keptAt.add(spotKey(n.beat.voice.bar.index, n.beat.playbackStart))
+  result.kept += stayed.filter(n => !n.isTieDestination).length
+  result.broken += broken.length
 }
 
 function mark(n: Note) {
@@ -280,36 +291,36 @@ function slotsOf(staff: Staff): Slot[] {
   return slots
 }
 
-function holdOf(spots: Spot[], pitches: number[], dead: boolean[]): Hold {
-  const frets = spots.filter((s, i) => s.fret > 0 && !dead[i]).map(s => s.fret)
+function holdOf(spots: Spot[], presses: Press[]): Hold {
+  const frets = spots.filter((s, i) => s.fret > 0 && !presses[i].dead).map(s => s.fret)
   if (!frets.length) return { spots, cost: 0, hands: [1, MAX_FRET - HAND] }
   const low = Math.min(...frets)
   const high = Math.max(...frets)
   const span = high - low
   let crossed = 0
   for (let i = 0; i < spots.length; i++) for (let j = 0; j < i; j++) {
-    if (!dead[i] && !dead[j] && (pitches[i] - pitches[j]) * (spots[i].string - spots[j].string) < 0) crossed++
+    if (!presses[i].dead && !presses[j].dead && (presses[i].pitch - presses[j].pitch) * (spots[i].string - spots[j].string) < 0) crossed++
   }
   const cost = W_SPAN * span + (span > HAND ? W_STRETCH : 0) + W_CROSSED * crossed
   return { spots, cost, hands: span <= HAND ? [Math.max(1, high - HAND), low] : [low, low] }
 }
 
 /** 一下里的几个音所有能按的组合，每个把位留代价最小的几种 */
-function enumerate(pinned: (Spot | null)[], pitches: number[], fretted: boolean[], tuning: number[], maxFret: number, dead: boolean[]): Hold[] {
+function enumerate(presses: Press[], tuning: number[], maxFret: number): Hold[] {
   const found: Hold[] = []
   const spots: Spot[] = []
-  const used = new Set(pinned.flatMap(s => (s ? [s.string] : [])))
+  const used = new Set(presses.flatMap(p => (p.pin ? [p.pin.string] : [])))
   const place = (i: number, low: number, high: number) => {
-    if (i === pitches.length) return void found.push(holdOf([...spots], pitches, dead))
-    const pin = pinned[i]
+    if (i === presses.length) return void found.push(holdOf([...spots], presses))
+    const { pitch, pin, fretted } = presses[i]
     if (pin) {
       spots[i] = pin
       place(i + 1, low, high)
       return
     }
     for (let string = 1; string <= tuning.length; string++) {
-      const fret = pitches[i] - tuning[tuning.length - string]
-      if (used.has(string) || fret < (fretted[i] ? 1 : 0) || fret > maxFret) continue
+      const fret = pitch - tuning[tuning.length - string]
+      if (used.has(string) || fret < (fretted ? 1 : 0) || fret > maxFret) continue
       const [a, b] = fret ? [Math.min(low, fret), Math.max(high, fret)] : [low, high]
       if (b - a > MAX_SPAN) continue
       used.add(string)
@@ -336,7 +347,7 @@ function solve(slots: Slot[], links: Map<Note, { to: Note; tie: boolean }[]>, ra
     const tapped = slot.notes[0].beat.tap
     const states: State[] = []
     slot.holds.forEach((h, hold) => {
-      const open = h.spots.filter((s, i) => !s.fret && !slot.notes[i].isDead && !isPinned(slot.notes[i])).length
+      const open = h.spots.filter((s, i) => !s.fret && !isPinned(slot.notes[i])).length
       const [low, high] = tapped ? [1, MAX_FRET - HAND] : h.hands
       for (let hand = low; hand <= high; hand++) {
         let cost = h.cost + W_POSITION * hand
@@ -405,25 +416,32 @@ function saved(id: string): Record<string, Shift> {
   }
 }
 
-/** 一首歌各轨的移位，按歌记住。keyOf：怎么认一轨 */
-export function useShifts(id: string, keyOf: (t: Track) => string | number) {
+/** 按短名认一轨，重新编排后轨多了少了也对得上。没有短名或者重名的按第几轨 */
+function keyOf(t: Track): string {
+  const name = t.shortName
+  return name && t.score.tracks.filter(x => x.shortName === name).length === 1 ? name : String(t.index)
+}
+
+/** 一首歌各轨的移位，按歌记住 */
+export function useShifts(id: string) {
   const shifts = ref(saved(id))
   const results = ref<Record<string, ShiftResult>>({})
-  /** 谱是原地改的，对象没换：照着谱算的东西（指板图）靠它知道变了 */
-  const version = ref(0)
 
   const shiftOf = (t: Track): Shift => shifts.value[keyOf(t)] ?? UNSHIFTED
-  function set(t: Track, shift: Shift) {
+  /** 换一种移位，返回八度变了没有（变了声音才要重装） */
+  function set(t: Track, shift: Shift): boolean {
+    const { octave } = shiftOf(t)
     const { [keyOf(t)]: _, ...rest } = shifts.value
     shifts.value = isShifted(shift) ? { ...rest, [keyOf(t)]: shift } : rest
     if (Object.keys(shifts.value).length) localStorage.setItem(`bapu.shift.${id}`, JSON.stringify(shifts.value))
     else localStorage.removeItem(`bapu.shift.${id}`)
+    apply(t)
+    return octave !== shift.octave
   }
   /** 把谱改成现在的设置。as：先按别的来，不动记住的设置 */
   function apply(t: Track, as = shiftOf(t)) {
     results.value = { ...results.value, [keyOf(t)]: applyShift(t, as) }
-    version.value++
   }
-  return { shiftOf, set, apply, version, resultOf: (t: Track): ShiftResult | undefined => results.value[keyOf(t)] }
+  return { shiftOf, set, apply, resultOf: (t: Track): ShiftResult | undefined => results.value[keyOf(t)] }
 }
 export type Shifts = ReturnType<typeof useShifts>

@@ -8,6 +8,7 @@ import {
 } from '../fretboard'
 import { toggle } from '../score-look'
 import { reduced } from '../scroll'
+import { revisionOf } from '../shift'
 
 /**
  * 跟着播放走的指板图，粘在谱面底下。三层叠着：全曲用到的位置、手在这个把位里接下来要弹的、正在响的。
@@ -19,14 +20,17 @@ const props = defineProps<{
   /** 现在的位置。每帧都在变，所以传函数，只有用到它的计算跟着变。null：位置不可信（录音没对齐） */
   position: () => Position | null
   playing: boolean
-  /** 谱原地改过几次（移位） */
-  version: number
 }>()
 
 const stringed = computed(() => props.tracks.filter(isStringed))
 const picked = ref(-1)
 const track = computed(() => stringed.value.find(t => t.index === picked.value) ?? stringed.value[0])
-const neck = computed(() => (props.version, track.value ? neckOf(track.value) : null))
+const neck = computed(() => {
+  const t = track.value
+  if (!t) return null
+  revisionOf(t) // 移位是原地改谱，改了要重算
+  return neckOf(t)
+})
 
 /** 位置每帧都变，下面几个计算合用一次的结果 */
 const at = computed(() => props.position())
@@ -57,6 +61,8 @@ const pitchAt = (n: { string: number; fret: number }) => neck.value!.tuning[n.st
 const pitchOf = (n: FretNote, up = 0) => (n.dead ? '×' : noteName(pitchAt(n) + n.harmonic + up, n.key, naming.value, up ? undefined : n.accidental))
 /** 正在弹的小节的调号，转调的曲子里全曲那层的名字跟着它 */
 const key = computed(() => neck.value?.keys[at.value?.bar ?? 0] ?? 0)
+/** 全曲那层的名字：升降号照谱上写的，调号不同的小节里除外 */
+const nameInAll = (n: FretNote) => noteName(pitchAt(n), key.value, naming.value, n.key === key.value ? n.accidental : undefined)
 const spot = (n: FretNote) => `${n.string}:${n.fret}${n.dead ? 'x' : ''}`
 
 /** 同一个位置只留一个（最先弹的） */
@@ -312,7 +318,7 @@ const INLAYS = [3, 5, 7, 9, 12, 15, 17, 19, 21, 24]
 
         <g v-if="has('all')" v-memo="[all, key, naming]">
           <g v-for="n in all" :key="spot(n)" class="note is-all" :transform="`translate(${x(n.fret)} ${y(n.string)})`">
-            <rect v-bind="pill(9, noteName(pitchAt(n), key, naming, n.key === key ? n.accidental : undefined))" /><text>{{ noteName(pitchAt(n), key, naming, n.key === key ? n.accidental : undefined) }}</text>
+            <rect v-bind="pill(9, nameInAll(n))" /><text>{{ nameInAll(n) }}</text>
           </g>
         </g>
         <path v-for="l in links" :key="l.key" class="link" :class="{ 'is-soon': l.soon }" :d="l.d" marker-end="url(#fretboard-arrow)" />

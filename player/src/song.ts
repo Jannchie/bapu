@@ -7,12 +7,23 @@ export type BarWarning = { bar: number; text: string }
 export interface ScoreAudio {
   id: string
   label: string
-  /** 谱上第 t 秒在录音的 offset + t × scale 秒；null 是没对齐 */
-  offset: number | null
-  scale: number
-  /** 录音的速度有快有慢时：按演奏顺序每个小节各拍的起点（秒），每小节最后多一个终点。有它就不看 offset、scale */
+  /** 谱上第 t 秒在录音的 offset + t × scale 秒；没有 offset 也没有 beats 是没对齐 */
+  offset?: number | null
+  scale?: number
+  /** 录音的速度有快有慢时：按演奏顺序每个小节各拍的起点（秒），每小节最后多一个终点 */
   beats?: number[][]
 }
+
+/** 曲库列表里的一首 */
+export interface SongItem {
+  id: string
+  title: string
+  /** 放在哪个文件夹里，用 / 分层；空的在最上面 */
+  collection: string
+}
+
+/** 播放器能直接读的谱 */
+export const SCORE_SUFFIXES = ['.gp', '.gp3', '.gp4', '.gp5', '.gpx', '.alphatex', '.atex']
 
 /** 一份打开的谱：Guitar Pro 或 alphaTex 文件的内容 */
 export interface OpenScore {

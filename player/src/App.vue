@@ -1,15 +1,16 @@
 <script setup lang="ts">
 import { RButton, RConfirmHost, RMenuHost, RResizeHandle, RToastHost, useConfirm, useSidebar, useToast } from '@roku-ui/vue'
 import { defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
-import { api, type Song } from './api'
+import { api } from './api'
+import DropVeil from './components/DropVeil.vue'
 import Library from './components/Library.vue'
-import type { OpenScore } from './song'
+import { type OpenScore, SCORE_SUFFIXES, type SongItem } from './song'
 
 // alphaTab 有一兆多，先让曲库显示出来
 const loadGpView = () => import('./components/GpView.vue')
 const GpView = defineAsyncComponent(loadGpView)
 
-const songs = ref<Song[]>([])
+const songs = ref<SongItem[]>([])
 const hashId = () => location.hash.slice(1) || null
 const selected = ref<string | null>(hashId())
 const score = shallowRef<OpenScore | null>(null)
@@ -129,29 +130,10 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', onHash))
     </template>
   </div>
 
-  <input ref="input" type="file" accept=".gp,.gp3,.gp4,.gp5,.gpx,.alphatex,.atex" multiple hidden @change="onPick">
-  <div v-if="dragging" class="veil"><span>松手打开</span></div>
+  <input ref="input" type="file" :accept="SCORE_SUFFIXES.join()" multiple hidden @change="onPick">
+  <DropVeil v-if="dragging" />
 
   <RToastHost />
   <RMenuHost />
   <RConfirmHost confirm-label="确定" cancel-label="取消" />
 </template>
-
-<style scoped>
-.veil {
-  position: fixed;
-  inset: 0;
-  z-index: var(--z-overlay);
-  display: grid;
-  place-items: center;
-  pointer-events: none;
-  background: var(--scrim);
-}
-
-.veil span {
-  padding: 1rem 1.5rem;
-  font-weight: 500;
-  background: var(--pop);
-  border-radius: var(--radius-lg);
-}
-</style>

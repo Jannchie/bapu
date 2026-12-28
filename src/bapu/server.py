@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .jobs import JOBS, ROOT, audio_dir, kind_of, read_meta
 from .pdf_score import PdfScore, PdfScoreError, read_pdf, to_alphatex
 from .pipeline import (
     ACCOMPANIMENT,
@@ -39,8 +40,6 @@ from .pipeline import (
 )
 from .separate import MIX_STEMS, STEM_LABELS
 
-ROOT = Path(__file__).resolve().parents[2]
-JOBS = ROOT / "out" / "jobs"
 WEB_DIST = ROOT / "web" / "dist"
 
 app = FastAPI(title="bapu")
@@ -55,11 +54,6 @@ def _job_dir(job_id: str) -> Path:
     if not d.is_dir() or not job_id.isalnum():
         raise HTTPException(404, "任务不存在")
     return d
-
-
-def _meta(d: Path) -> dict:
-    p = d / "meta.json"
-    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
 
 
 @lru_cache(maxsize=4096)
@@ -105,7 +99,7 @@ def _raw(d: Path) -> dict:
 
 def _run(job_id: str) -> None:
     d = JOBS / job_id
-    meta = _meta(d)
+    meta = read_meta(d)
     src = d / meta["filename"]
 
     def progress(stage: str, frac: float) -> None:
@@ -121,7 +115,7 @@ def _run(job_id: str) -> None:
                 raw = load_raw(d)
         progress("编排导出", 0.97)
         with _arrange_lock:
-            arrange(raw, d, _options(_meta(d)))
+            arrange(raw, d, _options(read_meta(d)))
         _status[job_id] = {"state": "done", "stage": "完成", "progress": 1}
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
@@ -134,12 +128,12 @@ def create_job(file: UploadFile) -> dict:
     job_id = hashlib.sha1(data).hexdigest()[:12]
     d = JOBS / job_id
     name = Path(file.filename or "audio").name
-    kind = _kind({"filename": name})
+    kind = kind_of({"filename": name})
     if kind == "midi" and not data.startswith(b"MThd"):
         raise HTTPException(422, "无效的 MIDI 文件")
     if kind == "score":
         _check_score(name, data)
-        if not _meta(d):
+        if not read_meta(d):
             d.mkdir(parents=True, exist_ok=True)
             (d / name).write_bytes(data)
             _save_meta(d, {"filename": name, "title": Path(name).stem})
@@ -150,15 +144,6 @@ def create_job(file: UploadFile) -> dict:
         _save_meta(d, {"filename": stored, "title": Path(name).stem, "options": {}})
         threading.Thread(target=_run, args=(job_id,), daemon=True).start()
     return {"id": job_id}
-
-
-SCORE_SUFFIXES = {".pdf", ".gp", ".gp3", ".gp4", ".gp5", ".gpx"}
-
-
-def _kind(meta: dict) -> str:
-    """曲库里的三种东西：audio 要扒谱的录音，midi，score 现成的吉他谱（PDF、Guitar Pro，不经过转写）"""
-    suffix = Path(meta.get("filename", "")).suffix.lower()
-    return "midi" if suffix in {".mid", ".midi"} else "score" if suffix in SCORE_SUFFIXES else "audio"
 
 
 def _read_pdf(data: bytes) -> PdfScore:
@@ -186,8 +171,8 @@ def _check_score(name: str, data: bytes) -> None:
 def _score_job(job_id: str) -> tuple[dict, Path]:
     """吉他谱的 meta 和谱文件。filename 是绝对路径时（批量导入的）谱留在原处，没有拷进曲库"""
     d = _job_dir(job_id)
-    meta = _meta(d)
-    if _kind(meta) != "score":
+    meta = read_meta(d)
+    if kind_of(meta) != "score":
         raise HTTPException(404, "不是吉他谱")
     path = d / meta["filename"]
     if not path.is_file():
@@ -228,22 +213,8 @@ def list_jobs() -> list[dict]:
         for d in sorted(JOBS.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
             m = _listed_meta(d)
             if m:
-                out.append({"id": d.name, "title": m.get("title"), "kind": _kind(m), "collection": m.get("collection", ""), **_state(d.name, m)})
+                out.append({"id": d.name, "title": m.get("title"), "kind": kind_of(m), "collection": m.get("collection", ""), **_state(d.name, m)})
     return out
-
-
-def _audio_dir(d: Path) -> Path | None:
-    meta = _meta(d)
-    if _kind(meta) != "midi":
-        return d
-    ref = meta.get("audio_job", "")
-    if not ref.isalnum():
-        return None
-    target = JOBS / ref
-    info = _meta(target)
-    if not info or _kind(info) != "audio" or not (target / info["filename"]).is_file():
-        return None
-    return target
 
 
 class AudioLink(BaseModel):
@@ -255,12 +226,12 @@ def link_audio(job_id: str, link: AudioLink) -> dict:
     """Link to an existing recording without copying it or changing its analysis."""
     d = _job_dir(job_id)
     with _arrange_lock:
-        meta = _meta(d)
-        if _kind(meta) != "midi":
+        meta = read_meta(d)
+        if kind_of(meta) != "midi":
             raise HTTPException(422, "只有 MIDI 任务可以关联原曲")
         if link.audio_job:
             source = _job_dir(link.audio_job)
-            if _kind(_meta(source)) != "audio" or _state(source.name, _meta(source))["state"] != "done":
+            if kind_of(read_meta(source)) != "audio" or _state(source.name, read_meta(source))["state"] != "done":
                 raise HTTPException(422, "请选择已完成分析的音频")
             meta["audio_job"] = source.name
         else:
@@ -272,15 +243,15 @@ def link_audio(job_id: str, link: AudioLink) -> dict:
 def _state(job_id: str, meta: dict) -> dict:
     if job_id in _status:
         return _status[job_id]
-    if _kind(meta) == "score" or (JOBS / job_id / "analysis.json").exists():
+    if kind_of(meta) == "score" or (JOBS / job_id / "analysis.json").exists():
         return {"state": "done", "stage": "完成", "progress": 1}
     return {"state": "error", "stage": "任务中断，请重新上传", "progress": 0}
 
 
 @app.get("/api/jobs/{job_id}")
 def job_status(job_id: str) -> dict:
-    m = _meta(_job_dir(job_id))
-    return {"id": job_id, "title": m.get("title"), "kind": _kind(m), "options": _options_json(_options(m)), **_state(job_id, m)}
+    m = read_meta(_job_dir(job_id))
+    return {"id": job_id, "title": m.get("title"), "kind": kind_of(m), "options": _options_json(_options(m)), **_state(job_id, m)}
 
 
 @app.delete("/api/jobs/{job_id}")
@@ -307,7 +278,7 @@ def job_parts(job_id: str) -> JSONResponse:
     """各声部的名字和原始转写（raw.json 里的音符，手改过的用改后的），按 PARTS 的顺序。哪一版见 analysis 的 notes_version。"""
     d = _job_dir(job_id)
     raw = _raw(d)
-    notes = raw_parts(raw, _options(_meta(d)))
+    notes = raw_parts(raw, _options(read_meta(d)))
     edited = read_edits(d)
     return JSONResponse([_part_json(p, notes[p.id], p.id in edited) for p in source_specs(raw) if p.id in notes])
 
@@ -328,7 +299,7 @@ def _set_edit(job_id: str, part: str, notes: list[dict] | None) -> JSONResponse:
     d = _job_dir(job_id)
     _need_raw(d)
     with _arrange_lock:
-        opts = _options(_meta(d))
+        opts = _options(read_meta(d))
         try:
             raw = set_edit(d, part, notes, opts)
         except KeyError:
@@ -387,7 +358,7 @@ def _align_job(job_id: str) -> None:
         with _lock:
             align_lyrics(d, progress)
         with _arrange_lock:
-            arrange(_raw(d), d, _options(_meta(d)), exports=False)
+            arrange(_raw(d), d, _options(read_meta(d)), exports=False)
         _lyrics_status.pop(job_id, None)
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
@@ -411,7 +382,7 @@ def put_lyrics(job_id: str, req: LyricsIn) -> dict:
         threading.Thread(target=_align_job, args=(job_id,), daemon=True).start()
     else:
         with _arrange_lock:
-            arrange(_raw(d), d, _options(_meta(d)), exports=False)
+            arrange(_raw(d), d, _options(read_meta(d)), exports=False)
     return _lyrics_json(job_id, d)
 
 
@@ -420,7 +391,7 @@ def rearrange(job_id: str, req: Options) -> JSONResponse:
     """只重排、只写 analysis.json，返回它的内容；供下载的文件删掉，下载时再补（ensure_export）。"""
     d = _job_dir(job_id)
     with _arrange_lock:
-        meta = _meta(d)
+        meta = read_meta(d)
         if req.title:
             meta["title"] = req.title
         meta["options"] = _options_json(req)
@@ -452,7 +423,7 @@ def job_files(job_id: str) -> dict:
     """
     d = _job_dir(job_id)
     downloads = [{"name": n, "label": e.label} for n, e in EXPORTS.items()] if (d / "raw.json").exists() else []
-    source = _audio_dir(d)
+    source = audio_dir(d)
     if source is None:
         return {"audio": [], "downloads": downloads, "audio_job": None}
     stems = [s for s in AUDIO_LABELS if (source / FILES[f"{s}.wav"]).is_file()]
@@ -469,14 +440,14 @@ def job_files(job_id: str) -> dict:
 @app.get("/api/jobs/{job_id}/files/{name}")
 def job_file(job_id: str, name: str) -> FileResponse:
     d = _job_dir(job_id)
-    meta = _meta(d)
+    meta = read_meta(d)
     if name == SOURCE or name.endswith(".wav"):
-        source = _audio_dir(d)
+        source = audio_dir(d)
         if source is None:
             raise HTTPException(404, "尚未关联原曲")
         d = source
         if name == SOURCE:
-            return FileResponse(d / _meta(d)["filename"])
+            return FileResponse(d / read_meta(d)["filename"])
     if name not in FILES:
         raise HTTPException(404)
     if name in EXPORTS and (d / "raw.json").exists():

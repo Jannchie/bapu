@@ -6,15 +6,14 @@ import { scheme } from 'bapu-player/scheme'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { Analysis, JobOptions } from '../api'
 import { barAt, now } from '../clock'
-import { along, cursorPath, moveTo, TimeCursorHandler, type MasterBarBounds, type Path } from 'bapu-player/cursor'
-import { engine, isMidi, type PitchShift } from '../engine'
+import { cursorPath, firstX, interpolate, moveTo, TimeCursorHandler, type MasterBarBounds, type Path } from 'bapu-player/cursor'
+import { engine, isMidi } from '../engine'
 import { fretboardOn, isStringed, type Position } from 'bapu-player/fretboard'
-import { A4_WIDTH, colors, DEFAULT_FORMS, FORMS, fonts, INK, noteSize, paper, paperWidth, recolor, rhythmElsewhere, rhythmMode, saveGp, showForms, sizing, toggle, type Form } from 'bapu-player/score-look'
+import { A4_WIDTH, colors, DEFAULT_FORMS, fonts, INK, noteSize, paper, paperWidth, recolor, rhythmElsewhere, rhythmMode, saveGp, showForms, sizing, type Form } from 'bapu-player/score-look'
 import { glide, scrollParent, stopGlide } from 'bapu-player/scroll'
-import { isShifted, rangeOfTrack, spotKey, UNSHIFTED, useShifts, type Shift } from 'bapu-player/shift'
+import { isShifted, UNSHIFTED, useShifts, type Shift } from 'bapu-player/shift'
 import Fretboard from 'bapu-player/components/Fretboard.vue'
-import LayoutMenu from 'bapu-player/components/LayoutMenu.vue'
-import ShiftMenu from 'bapu-player/components/ShiftMenu.vue'
+import ScoreTools from 'bapu-player/components/ScoreTools.vue'
 
 /**
  * 光标按时间走：每帧按引擎时间摆（moveCursor），见 cursor.ts。小节高亮还由 alphaTab 换，换的时候告诉这边
@@ -46,7 +45,7 @@ class BarCursorHandler extends TimeCursorHandler {
  * 六线谱只有弦乐器轨有（人声也排了吉他指法）；没有调弦的轨只选了六线时退回五线。
  * 光标跟着引擎走：每一拍按 analysis.grid.beats 做同步点（谱里第 i 小节就是分析里的第 i 小节），
  * alphaTab 用外部媒体模式，只读时间、点音符时请引擎 seek，自己不出声。它的播放状态也跟着引擎：
- * 只有它认为在播放时才高亮当前音符、用过渡动画挪光标。
+ * 只有它认为在播放时才高亮当前音符。
  * 滚动自己管：播放时把当前这一行滚到视口偏上的位置，暂停时只在光标跳到看不见的地方才滚；重新排版后原来看的那一行留在原处。
  */
 
@@ -81,9 +80,8 @@ const shown = computed(() => {
   return hit.length ? hit : tracks.value.slice(0, 1)
 })
 const stringed = computed(() => shown.value.filter(isStringed))
-const anyStringed = computed(() => stringed.value.length > 0)
 
-const shifts = useShifts(props.id, t => t.shortName)
+const shifts = useShifts(props.id)
 /** 编辑指法时按后端排的原样显示，点的音才对得上 */
 const shiftNow = (t: alphaTab.model.Track) => (editing.value ? UNSHIFTED : shifts.shiftOf(t))
 /** 听着录音（分轨、原曲） */
@@ -94,25 +92,13 @@ function shiftTracks(list: alphaTab.model.Track[]) {
 }
 /** 移了八度的声部，MIDI 跟着响谱上的音 */
 function shiftSound(list: alphaTab.model.Track[]) {
-  const map = new Map<string, PitchShift>()
-  for (const t of list) {
-    const { octave } = shiftNow(t)
-    const range = octave ? rangeOfTrack(t) : null
-    if (!range) continue
-    const kept = shifts.resultOf(t)?.keptAt
-    map.set(t.shortName, (pitch, at) => {
-      const to = pitch + octave * 12
-      const stays = at ? kept?.has(spotKey(at.bar, at.beat * 960)) : to < range[0] || to > range[1]
-      return stays ? pitch : to
-    })
-  }
-  engine.setShifts(map)
+  engine.setShifts(new Map(list.flatMap(t => {
+    const sound = shifts.resultOf(t)?.sound
+    return sound ? [[t.shortName, sound]] : []
+  })))
 }
 function changeShift(t: alphaTab.model.Track, shift: Shift) {
-  const { octave } = shifts.shiftOf(t)
-  shifts.set(t, shift)
-  shiftTracks([t])
-  if (octave !== shift.octave) shiftSound(tracks.value)
+  if (shifts.set(t, shift)) shiftSound(tracks.value)
   requestRender()
 }
 
@@ -192,11 +178,10 @@ function measureTabPairs(settings: alphaTab.Settings, s: alphaTab.model.Score, t
     const bars = renderer.boundsLookup?.staffSystems[0]?.bars
     if (!bars || bars.length < 2) return widths
     const first = bars[0]
-    const start = (bar: MasterBarBounds) => bar.bars[0]?.beats[0]?.onNotesX ?? bar.visualBounds.x
     // The first measure already includes the clef and time signature. Remove
     // the ordinary note inset when estimating the start of subsequent lines.
-    const inset = start(bars[1]) - bars[1].visualBounds.x
-    const header = Math.max(0, start(first) - inset)
+    const inset = firstX(bars[1]) - bars[1].visualBounds.x
+    const header = Math.max(0, firstX(first) - inset)
     const pairs: number[] = []
     for (let i = 1; i < bars.length; i++) {
       const left = bars[i - 1]
@@ -417,12 +402,11 @@ function moveCursor() {
   const [i, pos] = locate(engine.heard())
   const mb = lookup.findMasterBarByIndex(i)
   if (!mb) return
-  moveTo(c, mb, along(pathOf(lookup, mb), pos))
+  moveTo(c, mb, interpolate(pathOf(lookup, mb), pos))
 }
 
 /**
- * alphaTab 的播放状态跟着引擎。它不出声也不计时（时间是 push 给的），但只有它认为在播放时
- * 才高亮当前音符、用过渡动画把光标挪到下一拍；一直停在暂停状态的话光标是每帧摆一次，也没有高亮。
+ * alphaTab 的播放状态跟着引擎。它不出声也不计时（时间是 push 给的），但只有它认为在播放时才高亮当前音符。
  */
 function syncPlayer() {
   const a = api_.value
@@ -796,22 +780,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <span class="score__sep" aria-hidden="true" />
-      <div class="score__group" role="group" aria-label="形式">
-        <button
-          v-for="f in FORMS"
-          :key="f.value"
-          type="button"
-          class="chip"
-          :aria-pressed="forms.includes(f.value)"
-          :disabled="f.value === 'tabs' && !anyStringed"
-          @click="forms = toggle(forms, f.value)"
-        >
-          {{ f.label }}
-        </button>
-      </div>
-      <button type="button" class="chip" :aria-pressed="fretboardOn && anyStringed" :disabled="!anyStringed" @click="fretboardOn = !fretboardOn">指板</button>
-      <ShiftMenu :tracks="stringed" :shifts="shifts" :recorded="recorded" :disabled="editing" @change="changeShift" />
-      <LayoutMenu :host="surface?.parentElement" />
+      <ScoreTools v-model:forms="forms" :stringed="stringed" :shifts="shifts" :recorded="recorded" :fixed="editing" :host="surface?.parentElement" @shift="changeShift" />
       <button v-if="canEdit" type="button" class="chip" :aria-pressed="editing" :disabled="busy" @click="toggleEditor">
         {{ editing ? '完成指法' : '编辑指法' }}
       </button>
@@ -847,7 +816,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div ref="surface" class="score__surface score-paper" :class="{ 'is-hidden': state !== 'ready' }" />
-    <Fretboard ref="fretboard" v-if="state === 'ready' && fretboardOn" :tracks="shown" :position="position" :playing="engine.state.playing" :version="shifts.version.value" />
+    <Fretboard ref="fretboard" v-if="state === 'ready' && fretboardOn" :tracks="shown" :position="position" :playing="engine.state.playing" />
   </div>
 </template>
 

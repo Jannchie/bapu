@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto'
 import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { basename, extname, join, resolve } from 'node:path'
-import type { BarWarning, ScoreAudio } from '../src/song.ts'
+import { type BarWarning, SCORE_SUFFIXES, type ScoreAudio, type SongItem } from '../src/song.ts'
 
 /**
  * 曲库：一个文件夹，每首歌一个子文件夹，名字是 id，里面的 song.json 写着曲名、谱和录音在哪。
  * 路径相对子文件夹，也可以是绝对路径（文件留在原处）。扒谱工具按同样的格式往里放（src/bapu/publish.py）。
  */
-export interface Song {
+interface Song {
   title: string
   /** 放在哪个文件夹里，用 / 分层；空的在最上面 */
   collection: string
@@ -21,12 +21,6 @@ export interface Song {
   removed?: boolean
 }
 
-export interface SongItem {
-  id: string
-  title: string
-  collection: string
-}
-
 /** 要告诉用户的错误 */
 export class LibraryError extends Error {
   readonly status: number
@@ -35,8 +29,6 @@ export class LibraryError extends Error {
     this.status = status
   }
 }
-
-export const SCORE_SUFFIXES = ['.gp', '.gp3', '.gp4', '.gp5', '.gpx', '.alphatex', '.atex']
 
 export class Library {
   readonly root: string

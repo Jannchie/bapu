@@ -4,9 +4,9 @@ import bravuraUrl from '@coderline/alphatab/font/Bravura.woff2?url'
 import soundFontUrl from '@coderline/alphatab/soundfont/sonivox.sf3?url'
 import { hasOpenLayer, RButton, RPopover, RSegmented, RSelect, useSidebar, vTooltip } from '@roku-ui/vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
-import { along, cursorPath, moveTo, SynthClock, TimeCursorHandler, type Path } from '../cursor'
+import { cursorPath, interpolate, moveTo, SynthClock, TimeCursorHandler, type Path } from '../cursor'
 import { fretboardOn, isStringed, type Position } from '../fretboard'
-import { colors, DEFAULT_FORMS, FORMS, fonts, noteSize, paper, paperWidth, recolor, rhythmMode, saveGp, showForms, sizing, toggle, type Form } from '../score-look'
+import { colors, DEFAULT_FORMS, fonts, noteSize, paper, paperWidth, recolor, rhythmMode, saveGp, showForms, sizing, toggle, type Form } from '../score-look'
 import { scheme } from '../scheme'
 import { glide, scrollParent } from '../scroll'
 import { useShifts, type Shift } from '../shift'
@@ -14,8 +14,7 @@ import { SmoothTime } from '../smooth'
 import type { BarWarning, ScoreAudio } from '../song'
 import { fmtTime, nextRate, RATE_OPTIONS } from '../time'
 import Fretboard from './Fretboard.vue'
-import LayoutMenu from './LayoutMenu.vue'
-import ShiftMenu from './ShiftMenu.vue'
+import ScoreTools from './ScoreTools.vue'
 
 /**
  * 打开的 Guitar Pro 文件，或由 PDF 转成的 alphaTex（这时有 warnings：自检没通过的小节）。
@@ -63,8 +62,7 @@ let api: alphaTab.AlphaTabApi | null = null
 const tracks = computed(() => score.value?.tracks ?? [])
 const shownTracks = computed(() => tracks.value.filter(t => shown.value.includes(t.index)))
 const stringed = computed(() => shownTracks.value.filter(isStringed))
-const anyStringed = computed(() => stringed.value.length > 0)
-const shifts = useShifts(props.id, t => t.index)
+const shifts = useShifts(props.id)
 const title = computed(() => score.value?.title || props.name)
 const facts = computed(() => {
   const s = score.value
@@ -123,6 +121,7 @@ function render() {
     api.settings.notation.rhythmMode = rhythm
     api.updateSettings()
   }
+  keepPlace()
   const list = shownTracks.value
   // 换声部、形式时不重新装载 MIDI，播放位置留在原处
   if (api.score === s) api.renderTracks(list)
@@ -252,44 +251,33 @@ function timeline() {
   return points
 }
 /** 在时间表里从一栏查另一栏：0 是 tick，1 是秒 */
-const convert = (value: number, from: 0 | 1) => lookup(timeline(), value, from)
-/** 分段直线：points 的两栏都递增，从 from 那栏的值查另一栏 */
-function lookup(points: [number, number][], value: number, from: 0 | 1): number {
-  if (points.length < 2) return 0
-  const to = from ? 0 : 1
-  let lo = 0
-  let hi = points.length - 1
-  while (lo < hi - 1) {
-    const mid = (lo + hi) >> 1
-    if (points[mid][from] <= value) lo = mid
-    else hi = mid
-  }
-  const [a, b] = [points[lo], points[hi]]
-  const part = Math.min(1, Math.max(0, (value - a[from]) / (b[from] - a[from] || 1)))
-  return a[to] + part * (b[to] - a[to])
-}
+const convert = (value: number, from: 0 | 1) => interpolate(timeline(), value, from)
 
-/** 每个小节（反复的按演奏顺序展开）的起点落在录音的哪里。片段示范的开头几小节在录音之前，是负数 */
-/** 第几 tick 在录音的第几秒 */
+/** 第几 tick 在录音的第几秒。片段示范的开头几小节在录音之前，是负数 */
 function audioTimeline({ offset, scale, beats }: ScoreAudio): [tick: number, time: number][] {
-  if (!beats) return timeline().map(([tick, time]) => [tick, (offset ?? 0) + time * scale])
+  if (!beats) return timeline().map(([tick, time]) => [tick, (offset ?? 0) + time * (scale ?? 1)])
   return bars().slice(0, beats.length).flatMap((bar, i) =>
     beats[i].map((time, k): [number, number] => [bar.start + ((bar.end - bar.start) * k) / (beats[i].length - 1), time]))
 }
+/** alphaTab 用的同步点：时间表里的每个点，换算成第几小节、第几遍、小节里的几成 */
 function syncPoints(audio: ScoreAudio) {
+  const list = bars()
   const seen = new Map<number, number>()
+  const nth = list.map(({ masterBar: { index } }) => {
+    const n = seen.get(index) ?? 0
+    seen.set(index, n + 1)
+    return n
+  })
   const points: alphaTab.model.FlatSyncPoint[] = []
-  const add = (barIndex: number, barPosition: number, barOccurence: number, tick: number) =>
-    points.push({ barIndex, barPosition, barOccurence, millisecondOffset: lookup(times, tick, 0) * 1000 })
-  const times = audioTimeline(audio)
-  for (const [i, bar] of bars().entries()) {
-    const index = bar.masterBar.index
-    const nth = seen.get(index) ?? 0
-    seen.set(index, nth + 1)
-    // 跟着录音忽快忽慢的，每一拍都对一次
-    const steps = audio.beats?.[i] ? audio.beats[i].length - 1 : 1
-    for (let k = 0; k < steps; k++) add(index, k / steps, nth, bar.start + ((bar.end - bar.start) * k) / steps)
-    if (bar === bars().at(-1)) add(index, 1, nth, bar.end)
+  let last = -1
+  for (const [tick, time] of audioTimeline(audio)) {
+    if (tick === last) continue
+    last = tick
+    const i = barIndex(tick)
+    const bar = list[i]
+    points.push({
+      barIndex: bar.masterBar.index, barOccurence: nth[i], barPosition: (tick - bar.start) / (bar.end - bar.start), millisecondOffset: time * 1000,
+    })
   }
   return points
 }
@@ -318,16 +306,16 @@ function heardTimeline(audio: ScoreAudio) {
 
 function hearNow() {
   if (!st.playing) return
-  const audio = recording.value && audioElement()
-  if (recording.value) {
-    if (!audio || unaligned.value) return
-    const t = convert(lookup(heardTimeline(recording.value), audioTime.read(audio.currentTime, audio.playbackRate), 1), 0)
-    // 小的倒退是报时的误差，大的是真的跳了
-    if (t > heard || heard - t > 0.3) heard = Math.max(0, t)
+  if (!recording.value) {
+    const output = api?.player?.output as { context?: AudioContext | null } | undefined
+    heard = Math.max(heard, clock.heard(st.rate, output?.context) ?? 0)
     return
   }
-  const output = api?.player?.output as { context?: AudioContext | null } | undefined
-  heard = Math.max(heard, clock.heard(st.rate, output?.context) ?? 0)
+  const audio = audioElement()
+  if (!audio || unaligned.value) return
+  const t = convert(interpolate(heardTimeline(recording.value), audioTime.read(audio.currentTime, audio.playbackRate), 1), 0)
+  // 小的倒退是报时的误差，大的是真的跳了
+  if (t > heard || heard - t > 0.3) heard = Math.max(0, t)
 }
 
 const paths = new WeakMap<object, Map<PlayedBar, Path>>()
@@ -382,7 +370,7 @@ function place() {
   const mb = lookup.findMasterBarByIndex(bar.masterBar.index)
   const path = pathOf(lookup, list, index)
   if (!mb || !path) return
-  if (cursor.beatCursor) moveTo(cursor.beatCursor, mb, along(path, tick))
+  if (cursor.beatCursor) moveTo(cursor.beatCursor, mb, interpolate(path, tick))
   const v = mb.visualBounds
   cursor.barCursor?.setBounds(v.x, v.y, v.w, v.h)
   let slot = st.playing && !unaligned.value ? bar.firstBeat : null
@@ -535,21 +523,22 @@ function playPause() {
   if (!st.playing) follow()
   api?.playPause()
 }
+/** 跳到别处，谱面跟过去 */
+function jump(move: (a: alphaTab.AlphaTabApi) => void) {
+  if (!api) return
+  follow()
+  seeking = true
+  move(api)
+}
 function step(d: number) {
   if (!api) return
   const list = bars()
   const to = list[Math.max(0, Math.min(list.length - 1, barIndex(api.tickPosition) + d))]
-  if (!to) return
-  follow()
-  seeking = true
-  api.tickPosition = to.start
+  if (to) jump(a => (a.tickPosition = to.start))
 }
 function toBar(number: number) {
   const to = bars().find(b => b.masterBar.index === number - 1)
-  if (!api || !to) return
-  follow()
-  seeking = true
-  api.tickPosition = to.start
+  if (to) jump(a => (a.tickPosition = to.start))
 }
 function downloadGp() {
   if (!api || !score.value) return
@@ -560,19 +549,14 @@ function downloadGp() {
   score.value.backingTrack = track
 }
 function seek(e: Event) {
-  if (!api) return
-  follow()
-  seeking = true
-  api.timePosition = Number((e.target as HTMLInputElement).value) * 1000
+  const time = Number((e.target as HTMLInputElement).value) * 1000
+  jump(a => (a.timePosition = time))
 }
 function changeShift(track: alphaTab.model.Track, shift: Shift) {
-  const { octave } = shifts.shiftOf(track)
-  shifts.set(track, shift)
-  shifts.apply(track)
-  keepPlace()
+  const resound = shifts.set(track, shift)
   render()
   // 只换把位时声音不变，不用打断播放；放录音时等换回合成器再装
-  if (octave === shift.octave || source.value) return
+  if (!resound || source.value) return
   hold()
   api?.loadMidiForScore()
 }
@@ -602,7 +586,6 @@ watch(() => st.metronome, v => api && !source.value && (api.metronomeVolume = v 
 watch(() => st.countIn, v => api && !source.value && (api.countInVolume = v ? 1 : 0))
 watch([shown, forms], render)
 watch(noteSize, () => {
-  keepPlace()
   fit(surface.value?.clientWidth ?? 0)
   render()
 })
@@ -674,17 +657,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <span class="h-4 w-px bg-line" aria-hidden="true" />
-          <div class="flex gap-1" role="group" aria-label="形式">
-            <button
-              v-for="f in FORMS" :key="f.value" type="button" class="chip" :aria-pressed="forms.includes(f.value)"
-              :disabled="f.value === 'tabs' && !anyStringed" @click="forms = toggle(forms, f.value)"
-            >
-              {{ f.label }}
-            </button>
-          </div>
-          <button type="button" class="chip" :aria-pressed="fretboardOn && anyStringed" :disabled="!anyStringed" @click="fretboardOn = !fretboardOn">指板</button>
-          <ShiftMenu :tracks="stringed" :shifts="shifts" :recorded="!!source" @change="changeShift" />
-          <LayoutMenu :host="surface?.parentElement" />
+          <ScoreTools v-model:forms="forms" :stringed="stringed" :shifts="shifts" :recorded="!!source" :host="surface?.parentElement" @shift="changeShift" />
         </div>
       </div>
       <div class="page-body">
@@ -694,7 +667,7 @@ onBeforeUnmount(() => {
           <p class="empty-text">{{ failed }}</p>
         </div>
         <div v-show="!failed" class="score-paper-host" :class="{ 'gp--unaligned': unaligned }" :data-paper="paperWidth"><div ref="surface" class="score-paper" /></div>
-        <Fretboard v-if="score && fretboardOn" :tracks="shownTracks" :position="position" :playing="st.playing" :version="shifts.version.value" />
+        <Fretboard v-if="score && fretboardOn" :tracks="shownTracks" :position="position" :playing="st.playing" />
       </div>
     </div>
   </main>

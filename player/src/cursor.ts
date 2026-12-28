@@ -30,7 +30,7 @@ export class TimeCursorHandler extends alphaTab.ToNextBeatAnimatingCursorHandler
 export type Path = [at: number, x: number][]
 
 /** 小节里第一个音的 x */
-const firstX = (mb: MasterBarBounds) => mb.bars[0]?.beats[0]?.onNotesX ?? mb.visualBounds.x
+export const firstX = (mb: MasterBarBounds) => mb.bars[0]?.beats[0]?.onNotesX ?? mb.visualBounds.x
 
 /**
  * 小节 mb 里光标经过的点。starts 是每个音的起点和 x，end 是小节的长度（和起点同一种单位）。
@@ -53,13 +53,20 @@ export function cursorPath(lookup: Lookup, mb: MasterBarBounds, starts: Iterable
   return path
 }
 
-/** 位置 at 落在哪两个点之间，按比例取 x */
-export function along(path: Path, at: number): number {
-  let k = 1
-  while (k < path.length - 1 && path[k][0] <= at) k++
-  const [p0, x0] = path[k - 1]
-  const [p1, x1] = path[k]
-  return x0 + Math.min(1, Math.max(0, (at - p0) / (p1 - p0 || 1))) * (x1 - x0)
+/** 分段直线：points 的两栏都递增，从 from 那栏的值查另一栏。超出两头的按头尾算 */
+export function interpolate(points: [number, number][], value: number, from: 0 | 1 = 0): number {
+  if (points.length < 2) return 0
+  const to = from ? 0 : 1
+  let lo = 0
+  let hi = points.length - 1
+  while (lo < hi - 1) {
+    const mid = (lo + hi) >> 1
+    if (points[mid][from] <= value) lo = mid
+    else hi = mid
+  }
+  const [a, b] = [points[lo], points[hi]]
+  const part = Math.min(1, Math.max(0, (value - a[from]) / (b[from] - a[from] || 1)))
+  return a[to] + part * (b[to] - a[to])
 }
 
 export function moveTo(cursor: BeatCursor, mb: MasterBarBounds, x: number) {
