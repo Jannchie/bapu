@@ -52,9 +52,9 @@ const y = (string: number) => TOP + (string - 1) * GAP
 
 const pitchAt = (n: { string: number; fret: number }) => neck.value!.tuning[n.string - 1] + neck.value!.capo + n.fret
 /** 一个音实际响的音的名字，up 是推弦、滑弦高出的半音 */
-const pitchOf = (n: FretNote, up = 0) => (n.dead ? '×' : noteName(pitchAt(n) + n.harmonic + up, n.tonic, naming.value))
-/** 正在弹的小节的 do，转调的曲子里全曲那层的唱名跟着它 */
-const tonic = computed(() => neck.value?.tonics[at.value?.bar ?? 0] ?? 0)
+const pitchOf = (n: FretNote, up = 0) => (n.dead ? '×' : noteName(pitchAt(n) + n.harmonic + up, n.key, naming.value, up ? undefined : n.accidental))
+/** 正在弹的小节的调号，转调的曲子里全曲那层的名字跟着它 */
+const key = computed(() => neck.value?.keys[at.value?.bar ?? 0] ?? 0)
 const spot = (n: FretNote) => `${n.string}:${n.fret}${n.dead ? 'x' : ''}`
 
 /** 同一个位置只留一个（最先弹的） */
@@ -199,6 +199,12 @@ const links = computed(() => {
 const markSide = (n: FretNote) =>
   (n.to && n.to.fret > n.fret) || n.slideOut === 1 || n.slideIn === 1 || n.pulled ? -1 : 1
 
+/** 圆点。带升降号的名字宽，拉成胶囊形才看得清 */
+function pill(r: number, name: string) {
+  const half = r + (name.length - 1) * 3.5
+  return { x: -half, y: -r, width: half * 2, height: r * 2, rx: r }
+}
+
 /** 全曲那层之上的圆点，后面的压在前面的上面 */
 interface Dot {
   key: string
@@ -266,7 +272,7 @@ const INLAYS = [3, 5, 7, 9, 12, 15, 17, 19, 21, 24]
       </span>
     </div>
     <div ref="scroller" class="fretboard__scroll">
-      <svg :class="{ 'is-syllable': naming === 'syllable' }" :viewBox="`0 0 ${width} ${bottom + 34}`" :style="{ maxWidth: `${width * 1.15}px` }" aria-hidden="true">
+      <svg :viewBox="`0 0 ${width} ${bottom + 34}`" :style="{ maxWidth: `${width * 1.15}px` }" aria-hidden="true">
         <template v-if="has('hand')">
           <rect
             v-for="h in live.hands" :key="`h${h.soon}`" class="hand" :class="{ 'is-soon': h.soon }" v-bind="handBox(h)"
@@ -291,8 +297,8 @@ const INLAYS = [3, 5, 7, 9, 12, 15, 17, 19, 21, 24]
           v-for="s in strings" :key="`s${s}`" class="string" :class="{ 'is-ringing': ringing.has(s) }" :d="stringPath(s)"
           :stroke-width="0.8 + (s - 1) * 0.25 + (ringing.has(s) ? 1.5 : 0)"
         />
-        <g v-memo="[neck, tonic]">
-          <text v-for="s in strings" :key="`o${s}`" class="label" x="12" :y="y(s)">{{ noteName(pitchAt({ string: s, fret: 0 }), tonic, 'letter') }}</text>
+        <g v-memo="[neck, key]">
+          <text v-for="s in strings" :key="`o${s}`" class="label" x="12" :y="y(s)">{{ noteName(pitchAt({ string: s, fret: 0 }), key, 'letter') }}</text>
           <text v-for="f in frets" :key="`n${f}`" class="label" :x="middle(f)" :y="bottom + 24">{{ f }}</text>
         </g>
 
@@ -302,14 +308,14 @@ const INLAYS = [3, 5, 7, 9, 12, 15, 17, 19, 21, 24]
           </marker>
         </defs>
 
-        <g v-if="has('all')" v-memo="[all, tonic, naming]">
+        <g v-if="has('all')" v-memo="[all, key, naming]">
           <g v-for="n in all" :key="spot(n)" class="note is-all" :transform="`translate(${x(n.fret)} ${y(n.string)})`">
-            <circle r="9" /><text>{{ noteName(pitchAt(n), tonic, naming) }}</text>
+            <rect v-bind="pill(9, noteName(pitchAt(n), key, naming, n.key === key ? n.accidental : undefined))" /><text>{{ noteName(pitchAt(n), key, naming, n.key === key ? n.accidental : undefined) }}</text>
           </g>
         </g>
         <path v-for="l in links" :key="l.key" class="link" :class="{ 'is-soon': l.soon }" :d="l.d" marker-end="url(#fretboard-arrow)" />
         <g v-for="d in dots" :key="d.key" class="note" :class="d.look" :transform="d.at">
-          <circle :r="d.r" :class="{ struck: d.struck }" /><text>{{ d.name }}</text>
+          <rect v-bind="pill(d.r, d.name)" :class="{ struck: d.struck }" /><text>{{ d.name }}</text>
           <text v-if="d.marks" class="mark" :class="{ 'is-left': d.side < 0 }" :x="d.side * 11" y="-12">{{ d.marks }}</text>
         </g>
       </svg>
@@ -407,7 +413,7 @@ svg {
 }
 
 text {
-  font-size: 10px;
+  font-size: 11px;
   text-anchor: middle;
   dominant-baseline: central;
 }
@@ -417,13 +423,7 @@ text {
   fill: var(--text-3);
 }
 
-/* 唱名有三个字母的，小一号才放得进圆点 */
-.is-syllable .note:not(.is-dead) text:not(.mark) {
-  font-size: 9.75px;
-  letter-spacing: -0.04em;
-}
-
-.is-all circle {
+.is-all rect {
   fill: var(--surface-4);
 }
 
@@ -431,7 +431,7 @@ text {
   fill: var(--text-3);
 }
 
-.is-coming circle {
+.is-coming rect {
   fill: var(--surface);
   stroke: var(--now);
   stroke-width: 1.25;
@@ -443,7 +443,7 @@ text {
 }
 
 /* 马上要弹的一个（或一个和弦） */
-.is-next circle {
+.is-next rect {
   stroke-width: 2.5;
   stroke-opacity: 1;
 }
@@ -453,12 +453,12 @@ text {
   fill: var(--text);
 }
 
-.is-now circle {
+.is-now rect {
   fill: var(--now);
 }
 
 .is-now text {
-  font-size: 11px;
+  font-size: 12.5px;
   font-weight: 600;
   fill: var(--surface);
 }
@@ -507,7 +507,7 @@ text {
 
 @keyframes struck {
   from {
-    r: 15px;
+    scale: 1.36;
   }
 }
 </style>

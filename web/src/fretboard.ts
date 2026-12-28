@@ -26,8 +26,10 @@ export interface FretNote {
   fret: number
   /** 延音线连过来的：手已经按着，不用再弹 */
   held: boolean
-  /** 这一小节的 do 是哪个音（0 是 C） */
-  tonic: number
+  /** 这一小节的调号，见 Neck.keys */
+  key: number
+  /** 谱上指定的升降写法（升几个半音），没指定时按调号来 */
+  accidental?: number
   /** 弹它时手在哪个把位（Neck.hands 的下标） */
   hand: number
   /** 从更高的品勾下来的 */
@@ -57,8 +59,8 @@ export interface Neck {
   tuning: number[]
   capo: number
   bars: FretNote[][]
-  /** 各小节的 do：和简谱的 1 一样按调号取大调主音，小调也用关系大调的 */
-  tonics: number[]
+  /** 各小节的调号：几个升号，降号是负数。小调和关系大调一样，简谱的 1 也是这么定的 */
+  keys: number[]
   /** 各小节多长（tick） */
   lengths: number[]
   hands: Hand[]
@@ -70,7 +72,7 @@ export interface Hand {
   high: number
 }
 
-const { BendType, HarmonicType, SlideInType, SlideOutType, VibratoType } = alphaTab.model
+const { BendType, HarmonicType, NoteAccidentalMode, SlideInType, SlideOutType, VibratoType } = alphaTab.model
 
 /** 推弦的幅度：alphaTab 以四分之一音为单位 */
 const BENDS: Record<number, string> = { 1: '¼', 2: '半音', 3: '¾', 4: '全音', 6: '1½' }
@@ -107,13 +109,35 @@ const SLIDE_OUT: Partial<Record<alphaTab.model.SlideOutType, 1 | -1>> = {
   [SlideOutType.PickSlideDown]: -1,
 }
 
+const FORCED: Partial<Record<alphaTab.model.NoteAccidentalMode, number>> = {
+  [NoteAccidentalMode.ForceDoubleFlat]: -2,
+  [NoteAccidentalMode.ForceFlat]: -1,
+  [NoteAccidentalMode.ForceNatural]: 0,
+  [NoteAccidentalMode.ForceSharp]: 1,
+  [NoteAccidentalMode.ForceDoubleSharp]: 2,
+}
+
+/** 推弦的曲线。推上去后用延音线延续的音自己没有曲线，弦仍停在推到的高度 */
+function bendOf(n: alphaTab.model.Note): FretNote['bend'] {
+  if (n.hasBend) return n.bendPoints!.map(p => ({ at: p.offset / 60, by: p.value / 2 }))
+  const by = n.isTieDestination && n.tieOrigin ? bendOf(n.tieOrigin)?.at(-1)?.by : 0
+  return by ? [{ at: 0, by }] : undefined
+}
+
+/** 移调记谱的轨，谱上的调号换成实际响的调；其他轨原样 */
+function soundingKey(key: number, transposition: number): number {
+  if (transposition % 12 === 0) return key
+  const tonic = mod12(key * 7 + transposition)
+  return [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6].find(k => mod12(k * 7) === tonic)!
+}
+
 /** 一轨在指板上的全部音，按小节分好。没有弦的轨是 null */
 export function neckOf(track: alphaTab.model.Track): Neck | null {
   const staff = track.staves.find(s => s.isStringed)
   if (!staff) return null
   const strings = staff.tuning.length
   let id = 0
-  const tonics = staff.bars.map(b => mod12(b.keySignature * 7 + staff.displayTranspositionPitch))
+  const keys = staff.bars.map(b => soundingKey(b.keySignature, staff.displayTranspositionPitch))
   const bars = staff.bars.map((bar, i) => {
     const notes: FretNote[] = []
     for (const voice of bar.voices) {
@@ -128,7 +152,8 @@ export function neckOf(track: alphaTab.model.Track): Neck | null {
             string: strings - n.string + 1, // alphaTab 从最粗的弦数起
             fret: n.fret,
             held: n.isTieDestination,
-            tonic: tonics[i],
+            key: keys[i],
+            accidental: FORCED[n.accidentalMode],
             hand: 0,
             pulled: !!n.hammerPullOrigin && n.fret <= n.hammerPullOrigin.fret,
             slid: n.slideOrigin?.slideOutType === SlideOutType.Legato,
@@ -137,7 +162,7 @@ export function neckOf(track: alphaTab.model.Track): Neck | null {
             harmonic: n.realValue - n.realValueWithoutHarmonic,
             vibrato: hasVibrato(n),
             trill: n.isTrill ? n.trillFret : undefined,
-            bend: n.hasBend ? n.bendPoints!.map(p => ({ at: p.offset / 60, by: p.value / 2 })) : undefined,
+            bend: bendOf(n),
             to: to ? { fret: to.fret, slide: !n.hammerPullDestination } : undefined,
             slideIn: SLIDE_IN[n.slideInType],
             slideOut: SLIDE_OUT[n.slideOutType],
@@ -157,7 +182,7 @@ export function neckOf(track: alphaTab.model.Track): Neck | null {
   const masters = staff.bars.map(b => b.masterBar)
   const lengths = masters.map(m => m.calculateDuration())
   const hands = splitHands(bars, lengths, masters.map(m => m.isSectionStart))
-  return { tuning: staff.tuning, capo: staff.capo, bars, tonics, lengths, hands }
+  return { tuning: staff.tuning, capo: staff.capo, bars, keys, lengths, hands }
 }
 
 /** 一只手最多跨几品：四指各管一品是 3，伸一下是 4 */
@@ -321,21 +346,36 @@ export function fretAt(n: FretNote, tick: number): number {
   return Math.max(0, n.fret + away * part(leaving) + (n.slideIn ?? 0) * SCOOP * part(arriving))
 }
 
-const SHARPS = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B']
-const FLATS = ['C', 'D♭', 'D', 'E♭', 'E', 'F', 'G♭', 'G', 'A♭', 'A', 'B♭', 'B']
-/** 调号是降号的大调：F、B♭、E♭、A♭、D♭ */
-const FLAT_KEYS = new Set([5, 10, 3, 8, 1])
-const SYLLABLES = ['do', '♯do', 're', '♭mi', 'mi', 'fa', '♯fa', 'sol', '♭la', 'la', '♭si', 'si']
+/** C D E F G A B 离 C 几个半音 */
+const STEPS = [0, 2, 4, 5, 7, 9, 11]
+const ACCIDENTALS: Record<number, string> = { [-2]: '♭♭', [-1]: '♭', 0: '', 1: '♯', 2: '♯♯' }
+/** 调号里先升、先降的顺序：F C G D A E B，倒过来是降号的 */
+const SHARP_ORDER = [3, 0, 4, 1, 5, 2, 6]
 
-/** 音高 pitch 在 do 是 tonic 的调里的音名或唱名 */
-export function noteName(pitch: number, tonic: number, naming: Naming): string {
-  if (naming === 'syllable') return SYLLABLES[mod12(pitch - tonic)]
-  return (FLAT_KEYS.has(tonic) ? FLATS : SHARPS)[pitch % 12]
+/** 调号 key（升号的个数，降号是负数）里，音级 step 本身带的升降 */
+function signature(key: number, step: number): number {
+  const i = SHARP_ORDER.indexOf(step)
+  return key > i ? 1 : -key > 6 - i ? -1 : 0
+}
+
+/**
+ * 音高的音名，或简谱数字表示的唱名。升降号和 alphaTab 画的谱用同一套规则：谱上指定了写法（force）就照它，
+ * 否则调内音照调号，调外音在降号调里写降、其他写升。唱名的升降是相对调号说的，G 大调的 F 是 ♭7
+ */
+export function noteName(pitch: number, key: number, naming: Naming, force?: number): string {
+  const spellings = STEPS.map((semitone, step) => ({ step, offset: mod12(pitch - semitone + 6) - 6 }))
+  const { step, offset } = spellings.find(s => s.offset === force)
+    ?? spellings.find(s => s.offset === signature(key, s.step))
+    ?? spellings.find(s => s.offset === 0)
+    ?? spellings.find(s => s.offset === (key < 0 ? -1 : 1))!
+  if (naming === 'letter') return 'CDEFGAB'[step] + ACCIDENTALS[offset]
+  const tonic = key * 4 // 升一个号，主音上移五度，也就是四级
+  return ACCIDENTALS[offset - signature(key, step)] + ((((step - tonic) % 7) + 7) % 7 + 1)
 }
 
 export const NAMINGS = [
   { value: 'letter', label: '音名' },
-  { value: 'syllable', label: '唱名' },
+  { value: 'degree', label: '唱名' },
 ] as const
 export type Naming = (typeof NAMINGS)[number]['value']
 
@@ -356,7 +396,7 @@ function storedLayers(): Layer[] {
 
 /** 开着没有、看哪几层，跨曲子记住 */
 export const fretboardOn = ref(localStorage.getItem('bapu.fretboard') === '1')
-export const naming = ref<Naming>(localStorage.getItem('bapu.fretboardNaming') === 'syllable' ? 'syllable' : 'letter')
+export const naming = ref<Naming>((localStorage.getItem('bapu.fretboardNaming') ?? 'letter') === 'letter' ? 'letter' : 'degree')
 export const layers = ref<Layer[]>(storedLayers())
 watch(fretboardOn, v => localStorage.setItem('bapu.fretboard', v ? '1' : '0'))
 watch(naming, v => localStorage.setItem('bapu.fretboardNaming', v))
