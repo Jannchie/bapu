@@ -65,6 +65,17 @@ uv run bapu-check <任务 id> --part vocals   # 只看一个声部；--json 输�
 
 人声、贝斯对照 CREPE 音高曲线，吉他和关联了原曲的 MIDI 对照 basic-pitch；钢琴和「其他」扒的时候用的就是 basic-pitch，不核对。没有冲突不等于正确，MIDI 尤其如此：它可能本来就是模型扒的，拿 basic-pitch 去核对 basic-pitch 扒的 MIDI，自然处处对得上。所以 MIDI 只看「对不上」的地方。
 
+换方法重扒一个声部（人声或吉他），也可以只重扒几小节：
+
+```sh
+uv run bapu-redo <任务 id> guitar                       # 用默认方法重扒，存成候选，和现在的比较
+uv run bapu-redo <任务 id> guitar --method basic_pitch  # 换别的方法
+uv run bapu-redo <任务 id> guitar --bars 5-8            # 只重扒第 5–8 小节
+uv run bapu-redo <任务 id> guitar --apply muscriptor    # 换成这个候选；--apply previous 换回去
+```
+
+不加 `--apply` 不会改谱。手改过的声部不替换。比较时如果候选用的就是核对的模型，「对得上」标成不算数。以前扒的歌不会自动重扒，吉他有问题的用这个命令换。
+
 首次运行会下载模型权重：SOME 约 435MB 放在 `~/.cache/bapu/some/`；分轨模型放在 `~/.cache/bapu/separator/`（`BS-Roformer-SW.ckpt` 与 `bs_roformer_karaoke_frazer_becruily.ckpt`，由 audio-separator 下载），beat_this 约 80MB 放在 `~/.cache/torch/hub/checkpoints/`。下载卡住时可以用 curl 手动放进对应目录，文件名见报错信息。
 
 吉他转写用 [MuScriptor](https://github.com/muscriptor/muscriptor) medium（约 1.2GB）。它的权重是 **CC BY-NC 4.0（禁止商用）**，在 Hugging Face 上需要先 `uvx hf auth login` 并在 [模型页](https://huggingface.co/MuScriptor/muscriptor-medium) 同意条款；拿不到时吉他自动改用 basic-pitch。
