@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import audio, check, guitar, pipeline, vocal
+from . import audio, check, guitar, lead, pipeline, vocal
 from .jobs import find_job, kind_of, read_meta
 from .notes import Note
 
@@ -33,10 +33,14 @@ def methods(part: str) -> tuple[str, dict[str, Method]]:
     def play(method: str, y: np.ndarray, sr: int) -> pipeline.Transcribed:
         return pipeline.Transcribed(guitar.METHODS[method](y, sr))
 
+    def solo(y: np.ndarray, sr: int) -> pipeline.Transcribed:
+        contour, onset = lead.listen(y, sr)
+        return pipeline.Transcribed(lead.transcribe(contour, onset), contour=contour)
+
     if part == "vocals":
         return vocal.DEFAULT, {k: partial(sing, k) for k in vocal.METHODS}
     if part == "guitar":
-        return guitar.DEFAULT, {k: partial(play, k) for k in guitar.METHODS}
+        return guitar.DEFAULT, {**{k: partial(play, k) for k in guitar.METHODS}, "lead": solo}  # lead 只适合单音旋律
     raise ValueError(f"{part} 没有别的方法可换，能重扒的是 vocals、guitar")
 
 
@@ -69,11 +73,19 @@ def _read(path: Path) -> Candidate:
     return Candidate(**json.loads(path.read_text(encoding="utf-8")))
 
 
+def _stem(job: Path, part: str) -> Path:
+    spec = next(p for p in pipeline.PARTS if p.id == part)
+    return job / "stems" / f"{spec.stem}.wav"
+
+
 def _sound(job: Path, part: str) -> tuple[np.ndarray, int]:
     """这个声部的分轨"""
-    spec = next(p for p in pipeline.PARTS if p.id == part)
-    y, sr = audio.load(job / "stems" / f"{spec.stem}.wav", sr=44100, mono=True)
+    y, sr = audio.load(_stem(job, part), sr=44100, mono=True)
     return y[0], sr
+
+
+def _fresh(path: Path, source: Path) -> bool:
+    return path.is_file() and path.stat().st_mtime >= source.stat().st_mtime
 
 
 def splice(old: list[Note], new: list[Note], start: float, end: float) -> list[Note]:
@@ -93,8 +105,10 @@ def redo(job: Path, part: str, method: str | None = None, bars: tuple[int, int] 
     if method not in table:
         raise ValueError(f"没有 {method}，{part} 可以用 {'、'.join(table)}")
     y, sr = _sound(job, part)
+    contour = None
     if bars is None:
         new = table[method](y, sr)
+        contour = new.contour
         name = method
     else:
         arr = pipeline.compute(pipeline.load_raw(job), pipeline.options_of(meta))
@@ -115,6 +129,11 @@ def redo(job: Path, part: str, method: str | None = None, bars: tuple[int, int] 
         new = pipeline.Transcribed(patch(stored["parts"][part], found.notes), None,
                                    None if detail is None or found.detail is None else patch(detail, found.detail))
         name = f"{method}@{first}-{last}"
+        # 认推弦、滑音要整条分轨的曲线，它和重扒哪几小节无关，存过就不再算
+        if found.contour is not None and not _fresh(job / lead.CONTOUR, _stem(job, part)):
+            contour = lead.listen(y, sr)[0]
+    if contour is not None:
+        contour.save(job / lead.CONTOUR)
     _save(job, part, name, Candidate(method, [n.to_dict() for n in new.notes], new.tuning,
                                       None if new.detail is None else [n.to_dict() for n in new.detail]))
 

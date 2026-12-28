@@ -58,7 +58,7 @@ const dragging = ref(false)
 const uploading = ref(false)
 const arranging = ref(false)
 const DEFAULT_OPTS: Required<JobOptions> = { tempo_factor: 1, bpm: null, beats_per_bar: null, bar_shift: 0, key_override: null, detail: false,
-  melody_source: '', melody_mode: 'smooth', octave: 0, max_fret: 22, fewer_shifts: true, fewer_skips: true, string_overrides: {} }
+  melody_source: '', melody_mode: 'smooth', octave: 0, max_fret: 22, fewer_shifts: true, fewer_skips: true, string_overrides: {}, link_overrides: {} }
 const opts = ref<Required<JobOptions>>({ ...DEFAULT_OPTS })
 
 watch(view, v => localStorage.setItem('bapu.view', v))

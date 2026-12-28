@@ -17,7 +17,7 @@ from itertools import pairwise
 import numpy as np
 
 from .beats import BeatGrid
-from .notes import Note
+from .notes import MAX_BEND, Note
 from .score import TPB
 
 GUITAR = (64, 59, 55, 50, 45, 40)  # 1–6 弦（E4 B3 G3 D3 A2 E2），1 弦最细
@@ -39,6 +39,7 @@ W_MOVE = 0.4  # 换把每移动一品
 W_SHIFT = 0.5  # 换把的固定代价
 W_POSITION_CHORDS = 0.06  # 伴奏（hold）用的把位代价：和弦按在低把位好读也好弹，比独奏的偏好强一些
 W_LINK = 4.0  # 连奏、滑音的两个音不在同一根弦上（击弦、滑音只能在一根弦上做），比换把贵得多
+W_BEND = 1e6  # 推弦、放回时手指按着同一个地方，不能换
 W_HOLD = 1.0  # 前后相接的同一个音换了弦（按住的音没法连过去，谱上要重写一遍）
 MAX_VOICES = 4  # 精简后的和弦最多几个音
 
@@ -57,7 +58,14 @@ class TabEvent:
     slide_in: str | None = None
     slide_out: str | None = None
     vibrato: bool = False
-    held: frozenset[int] = frozenset()  # 从上一个事件按住不动的弦（同弦同品、前后相接）：谱上写成连音，不再写品格
+    bend: int = 0  # 弦已经推高了几个半音：听到的是 pitches，手按的低这么多
+    bend_to: int = 0  # 这个音结束时推到几个半音
+    held: frozenset[int] = frozenset()  # 从上一个事件按住不动的弦（同弦同品、前后相接，推弦和放回也算）：谱上写成连音，不再写品格
+
+    @property
+    def fretted(self) -> tuple[int, ...]:
+        """手按着的音高"""
+        return tuple(p - self.bend for p in self.pitches) if self.bend else self.pitches
 
 
 # ---------------------------------------------------------------- 量化
@@ -249,10 +257,10 @@ def assign_fingering(events: list[TabEvent], tuning: tuple[int, ...], *, max_fre
     谱上写成连音；把位代价用 W_POSITION_CHORDS。
     """
     w_position = W_POSITION_CHORDS if hold else W_POSITION
-    events[:] = [e for e in events if candidates(e.pitches, tuning)]
+    events[:] = [e for e in events if candidates(e.fretted, tuning)]
     if not events:
         return
-    cands = [candidates(e.pitches, tuning) for e in events]
+    cands = [candidates(e.fretted, tuning) for e in events]
     # 每个事件的状态：(按法下标, 把位, 单个按法代价)
     states = []
     for event, choices in zip(events, cands, strict=True):
@@ -282,7 +290,10 @@ def assign_fingering(events: list[TabEvent], tuning: tuple[int, ...], *, max_fre
             moved = _moved(events[k - 1].pitches, events[k].pitches, tuning)
             if moved is not None:
                 trans = trans + W_HOLD * moved[idx[k][:, None], idx[k - 1][None, :]]
-        if events[k - 1].link:
+        if events[k - 1].link == "bend":
+            # 两个音按着的音高一样（TabEvent.fretted），候选按法也就一样，比下标就行
+            trans = trans + W_BEND * (idx[k][:, None] != idx[k - 1][None, :])
+        elif events[k - 1].link:
             broken = np.array([[not _linkable(events[k - 1].link, p, q) for p in cands[k - 1]] for q in cands[k]])
             trans = trans + W_LINK * broken[idx[k][:, None], idx[k - 1][None, :]]
         # 中间空一拍以上，手有时间挪：换把代价减半
@@ -298,7 +309,9 @@ def assign_fingering(events: list[TabEvent], tuning: tuple[int, ...], *, max_fre
         if k > 0:
             j = int(back[k - 1][j])
     for prev, e in pairwise(events):
-        if prev.link and not _linkable(prev.link, prev.fingering, e.fingering):
+        if prev.link == "bend":
+            e.held = frozenset(s for s, _ in e.fingering)
+        elif prev.link and not _linkable(prev.link, prev.fingering, e.fingering):
             prev.link = None  # 一根弦上弹不出来的连奏不标，老实重新拨
     if hold:
         mark_held(events)
@@ -338,4 +351,13 @@ def line_events(line: list[tuple[int, int, int]], tuning: tuple[int, ...] | None
             a.link = None
     if events:
         events[-1].link = None
+    for a, b in pairwise(events):
+        if a.link == "bend":
+            to = a.bend + b.pitches[0] - a.pitches[0]
+            if 0 <= to <= MAX_BEND:
+                a.bend_to = b.bend = b.bend_to = to  # b 接着推的话，下一轮再改 b.bend_to
+            else:
+                a.link = "slide"  # 推不到那么高，也不能往下推
+        elif a.bend:
+            a.link = None
     return events

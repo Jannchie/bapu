@@ -7,11 +7,12 @@
 
 from dataclasses import dataclass, field, replace
 from itertools import pairwise
+from pathlib import Path
 
 import numpy as np
 
 from .melody import FRAME, runs
-from .notes import Note
+from .notes import MAX_BEND, Note
 
 NEAR = 0.5  # 离目标音高这么多半音以内算到了
 SEARCH = 0.16  # 换音处在音符边界前后这么多秒里找（量化、手改过的边界和实际换音有出入）
@@ -46,6 +47,19 @@ class Contour:
     def __len__(self) -> int:
         return len(self.midi)
 
+    def save(self, path: Path) -> None:
+        np.savez_compressed(path, **{k: getattr(self, k).astype(np.float32) for k in ("midi", "conf", "onset", "db")})
+
+    @classmethod
+    def load(cls, path: Path, tuning: float = 0.0) -> "Contour | None":
+        """tuning：存的时候还没减的音准偏移。没存过，或是只存了音高的旧文件，返回 None"""
+        if not path.exists():
+            return None
+        with np.load(path) as f:
+            if "onset" not in f:
+                return None
+            return cls(f["midi"].astype(float) - tuning, f["conf"], f["onset"], f["db"])
+
     def shifted(self, octaves: int) -> np.ndarray:
         """整条曲线低 octaves 个八度。移得一样的给同一个数组"""
         if octaves not in self._shifted:
@@ -53,13 +67,18 @@ class Contour:
         return self._shifted[octaves]
 
 
-def annotate(notes: list[Note], c: Contour) -> list[Note]:
-    """返回标好奏法的音符（新的一份，按起音排序）。"""
+def annotate(notes: list[Note], c: Contour, bends: bool = False) -> list[Note]:
+    """返回标好奏法的音符（新的一份，按起音排序）。bends：吉他，滑上去又滑回原来的音算推弦再放回。
+    只差半音的分不清快慢，认不出来，要靠 Options.link_overrides。"""
     notes = [replace(n, link=None, slide_in=None, slide_out=None, vibrato=False)
              for n in sorted(notes, key=lambda n: n.onset)]
     curves = [_curve(n, c) for n in notes]
     for k, (a, b) in enumerate(pairwise(notes)):
         a.link = _link(a, b, curves[k], curves[k + 1], c)
+    if bends:
+        for a, b, back in zip(notes, notes[1:], notes[2:], strict=False):
+            if a.link == b.link == "slide" and a.pitch == back.pitch and 0 < b.pitch - a.pitch <= MAX_BEND:
+                a.link = b.link = "bend"
     for k, n in enumerate(notes):
         prev = notes[k - 1] if k else None
         nxt = notes[k + 1] if k + 1 < len(notes) else None
@@ -130,8 +149,8 @@ def _slide_in(n: Note, prev: Note | None, curve: np.ndarray, c: Contour) -> str 
     if len(part) * FRAME < 0.04:
         return None
     from_below, from_above = n.pitch - float(part.min()), float(part.max()) - n.pitch
-    if start == limit and prev is not None:
-        # 和前一个音没断开：从前一个音走过来的不算，要比两个音都低（高）才是滑入
+    if prev is not None and (start == limit or abs(curve[start] - prev.pitch) <= NEAR):
+        # 和前一个音没断开，或者就从它的音高起步：从前一个音走过来的不算，要比两个音都低（高）才是滑入
         from_below -= max(0, n.pitch - prev.pitch)
         from_above -= max(0, prev.pitch - n.pitch)
     if max(from_below, from_above) < MIN_BEND_IN:

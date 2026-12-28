@@ -227,6 +227,8 @@ def check(job: Path, raw: dict | None = None, only: str | None = None) -> dict:
     opts = pipeline.options_of(read_meta(job))
     raw = raw or pipeline.load_raw(job)
     arr = pipeline.compute(raw, opts)
+    if only and only == arr.source_id:  # 主旋律取自这个声部时，核对的是提取出来的主音
+        only = pipeline.SOLO.id
     rec, midi = Recording(source), "midi_tracks" in raw
     times = arr.bar_times
 

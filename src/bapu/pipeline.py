@@ -26,6 +26,7 @@ from . import (
     export,
     guitar,
     key,
+    lead,
     lyrics,
     melody,
     poly,
@@ -52,6 +53,7 @@ class Transcribed:
     notes: list[Note]
     tuning: float | None = None  # 全曲音准偏移（半音），只有人声模型测得出
     detail: list[Note] | None = None  # 保留快速经过音的版本，Options.detail 时代替 notes
+    contour: articulation.Contour | None = None  # 主音吉他整段的音高曲线（lead.listen）
     curves: tuple | None = None  # 转写途中算好的 (melody.pitch_track, vocal.onset_envelope)，只有人声有
 
 
@@ -242,12 +244,18 @@ class Options:
     fewer_shifts: bool = True
     fewer_skips: bool = True
     string_overrides: dict[str, int] = field(default_factory=dict)
+    # 主音吉他这个音怎么连到下一个："bend"、"slide"、"legato"，"" 是重新拨。键同 string_overrides
+    link_overrides: dict[str, str] = field(default_factory=dict)
+
+
+OVERRIDES = ("string_overrides", "link_overrides")  # 按音符存的选项，在 meta.json 里和 options 并列
 
 
 def options_of(meta: dict) -> Options:
     """meta.json 里存着的编排选项"""
     options = Options(**meta.get("options", {}), title=meta.get("title", ""))
-    options.string_overrides = meta.get("string_overrides", options.string_overrides)
+    for name in OVERRIDES:
+        setattr(options, name, meta.get(name, getattr(options, name)))
     return options
 
 
@@ -332,7 +340,13 @@ class Arrangement:
 
     def marks(self, part: str) -> dict[int, Note]:
         """单音声部每个音的奏法：起始 tick → 音符"""
-        return score.line_marks(self.parts.get(part, []), self.lines[part], self.grid)
+        marks = score.line_marks(self.parts.get(part, []), self.lines[part], self.grid)
+        if part == SOLO.id and self.options.link_overrides:
+            for start, _, pitch in self.lines[part]:
+                link = self.options.link_overrides.get(_note_id(self, start, pitch))
+                if link is not None and start in marks:
+                    marks[start] = replace(marks[start], link=link or None)
+        return marks
 
     @cached_property
     def tracks(self) -> list[alphatex.Track]:
@@ -385,6 +399,8 @@ def compute(raw: dict, opts: Options | None = None) -> Arrangement:
         if not 5 <= opts.max_fret <= tab.MAX_FRET or not -2 <= opts.octave <= 2:
             raise ValueError("品位或八度超出范围")
         parts[SOLO.id] = extract(parts[source], opts.melody_mode, opts.octave, opts.max_fret)
+        if contour := raw.get("contours", {}).get(source):
+            parts[SOLO.id] = articulation.annotate(parts[SOLO.id], contour, bends=True)
     melody, bass = parts.get(SOLO.id if source else MELODY.id, []), parts.get(BASS.id, [])
     harmony = [n for p in specs if p.harmony for n in parts.get(p.id, [])]
     chord_notes = [replace(n, velocity=max(1, round(n.velocity * p.chord_weight)))
@@ -502,13 +518,16 @@ def ensure_export(load_raw: Callable[[], dict], out_dir: str | Path, name: str, 
         export_files(compute(load_raw(), opts), out, [name])
 
 
+def _note_id(arr: Arrangement, start: int, pitch: int) -> str:
+    return f"{arr.source_id}:{round(float(arr.grid.beat_time(start / score.TPB)) * 1000)}:{pitch}"
+
+
 def _position_id(arr: Arrangement, event: tab.TabEvent) -> str:
-    ms = round(float(arr.grid.beat_time(event.start / score.TPB)) * 1000)
-    return f"{arr.source_id}:{ms}:{event.pitches[0]}"
+    return _note_id(arr, event.start, event.pitches[0])
 
 
 def _positions(event: tab.TabEvent, limit: int) -> dict[int, int]:
-    pitch = event.pitches[0]
+    pitch = event.fretted[0]
     return {
         string: pitch - base
         for string, base in enumerate(tab.GUITAR, 1)
@@ -535,9 +554,11 @@ def _score_tracks(arr: Arrangement) -> list[alphatex.Track]:
         if p is SOLO:
             opts = arr.options
             # Keep incompatible pins dormant until the original fret limit returns.
+            bent = {b.start for a, b in pairwise(events) if a.link == "bend"}  # 弦跟着推之前的那个音
             fixed = {
                 e.start: string for e in events
-                if (string := opts.string_overrides.get(_position_id(arr, e))) is not None
+                if e.start not in bent
+                and (string := opts.string_overrides.get(_position_id(arr, e))) is not None
                 and string in _positions(e, opts.max_fret)
             }
             tab.assign_fingering(events, tab.GUITAR, max_fret=opts.max_fret,
@@ -655,7 +676,9 @@ def load_raw(out_dir: str | Path, edits: bool = True) -> dict:
     """读 raw.json；edits 时手改的声部换进去；有对齐好的歌词时修正旋律、挂上字（见 with_lyrics）；
     最后给旋律标奏法（见 with_articulation）。读转写结果都走这里"""
     ed = read_edits(out_dir) if edits else {}
-    return with_articulation(with_lyrics(with_edits(stored_raw(out_dir), ed), out_dir, set(ed)), out_dir)
+    raw = with_articulation(with_lyrics(with_edits(stored_raw(out_dir), ed), out_dir, set(ed)), out_dir)
+    # 主音吉他的奏法在 compute 里标，那时才知道是哪些音
+    return {**raw, "contours": {"guitar": articulation.Contour.load(Path(out_dir) / lead.CONTOUR)}}
 
 
 def _mono(notes: list[dict]) -> list[dict]:
@@ -766,20 +789,17 @@ def save_contour(out_dir: str | Path, y: np.ndarray, sr: int,
     转写时已经算过的 f0、onset 传进来，没有才算。"""
     midi, conf = melody.pitch_track(y, sr) if f0 is None else f0
     onset = vocal.onset_envelope(y, sr) if onset is None else onset
-    data = {"midi": midi, "conf": conf, "onset": onset, "db": melody.loudness(y, sr)}
-    np.savez_compressed(Path(out_dir) / LEAD_F0, **{k: v.astype(np.float32) for k, v in data.items()})
+    articulation.Contour(midi, conf, onset, melody.loudness(y, sr)).save(Path(out_dir) / LEAD_F0)
 
 
 def with_articulation(raw: dict, out_dir: str | Path) -> dict:
     """旋律声部标上连奏、滑音、颤音（articulation.annotate）。没存过主唱曲线的旧任务原样返回。"""
-    p = Path(out_dir) / LEAD_F0
     m = MELODY.id
-    if not p.exists() or not raw["parts"].get(m):
+    if not raw["parts"].get(m):
         return raw
-    with np.load(p) as f:
-        if "onset" not in f:  # 只为歌词存过音高的旧文件
-            return raw
-        contour = articulation.Contour(f["midi"].astype(float) - raw.get("tuning", 0.0), f["conf"], f["onset"], f["db"])
+    contour = articulation.Contour.load(Path(out_dir) / LEAD_F0, raw.get("tuning", 0.0))
+    if contour is None:
+        return raw
 
     def mark(notes: list[dict]) -> list[dict]:
         return [n.to_dict() for n in articulation.annotate([Note(**n) for n in notes], contour)]

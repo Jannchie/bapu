@@ -99,7 +99,7 @@ def _beat_tex(body: str, tick: int, chord: str | None, lyric: str | None = None)
 
 
 # 奏法 → alphaTex 音符属性。击弦和勾弦同一个写法，按音高往上往下显示成 H / P
-_LINKS = {"legato": "h", "slide": "sl"}
+_LINKS = {"legato": "h", "slide": "sl"}  # 推弦另写，见 _bend
 _SLIDE_IN = {"below": "sib", "above": "sia"}
 _SLIDE_OUT = {"down": "sod", "up": "sou"}
 
@@ -111,11 +111,21 @@ def _effects(e: tab.TabEvent, first: bool, last: bool) -> str:
         props.append(_SLIDE_IN[e.slide_in])
     if e.vibrato:
         props.append("v")
-    if last and e.link:
+    if bend := _bend(e, last):
+        props.append(bend)
+    if last and e.link in _LINKS:
         props.append(_LINKS[e.link])
     elif last and e.slide_out:
         props.append(_SLIDE_OUT[e.slide_out])
     return " ".join(props)
+
+
+def _bend(e: tab.TabEvent, last: bool) -> str | None:
+    """弦推着的高度，单位是四分音。推上去、放回来都在这个音的后四分之一。"""
+    start, end = e.bend * 2, (e.bend_to if last else e.bend) * 2
+    if not start and not end:
+        return None
+    return f"be (0 {start} 60 {end})" if start == end else f"be (0 {start} 45 {start} 60 {end})"
 
 
 def _beat(track: Track, ev: Event, bar_ticks: int, k: Key, chord: str | None) -> str:

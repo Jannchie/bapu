@@ -70,3 +70,32 @@ def test_effects_go_on_the_right_segment():
     e = tab.TabEvent(0, 60, (64,), link="slide", slide_in="below", vibrato=True)
     assert alphatex._effects(e, first=True, last=False) == "sib v"
     assert alphatex._effects(e, first=False, last=True) == "v sl"
+
+
+def test_up_and_back_is_a_bend_only_on_guitar():
+    notes = [Note(0, 0.5, 65), Note(0.5, 1, 67), Note(1, 1.5, 65)]
+    c = contour([(0, 65), (0.42, 65), (0.58, 67), (0.92, 67), (1.08, 65), (1.5, 65)], 1.5)
+    assert [n.link for n in annotate(notes, c, bends=True)] == ["bend", "bend", None]
+    assert "bend" not in [n.link for n in annotate(notes, c)]
+
+
+def test_walking_up_from_the_previous_note_is_not_a_scoop():
+    c = contour([(0, 60), (0.55, 60), (0.65, 63), (1, 63)], 1)
+    assert annotate([Note(0, 0.4, 60), Note(0.6, 1, 63)], c)[1].slide_in is None
+
+
+def test_bent_notes_keep_the_finger_where_it_was():
+    line = [(0, 6, 65), (6, 12, 67), (12, 18, 65)]
+    marks = {0: Note(0, 1, 65, link="bend"), 6: Note(1, 2, 67, link="bend"), 12: Note(2, 3, 65)}
+    events = tab.line_events(line, tab.GUITAR, marks)
+    tab.assign_fingering(events, tab.GUITAR)
+    assert len({e.fingering for e in events}) == 1
+    assert [len(e.held) for e in events] == [0, 1, 1]  # 没有重新拨，谱上不再写品格
+    assert [(e.bend, e.bend_to) for e in events] == [(0, 2), (2, 0), (0, 0)]
+    assert alphatex._effects(events[0], first=True, last=True) == "be (0 0 45 0 60 4)"
+    assert alphatex._effects(events[1], first=True, last=True) == "be (0 4 45 4 60 0)"
+
+
+def test_bend_too_high_is_written_as_a_slide():
+    events = tab.line_events([(0, 6, 60), (6, 12, 65)], tab.GUITAR, {0: Note(0, 1, 60, link="bend")})
+    assert events[0].link == "slide" and events[1].bend == 0

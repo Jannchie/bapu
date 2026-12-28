@@ -130,6 +130,8 @@ export interface JobFiles {
 
 export interface JobOptions {
   string_overrides?: Record<string, number>
+  /** 主音吉他某个音怎么连到下一个，按音符 id */
+  link_overrides?: Record<string, '' | 'bend' | 'slide' | 'legato'>
   melody_source?: string
   melody_mode?: 'smooth' | 'highest'
   max_fret?: number

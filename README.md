@@ -70,6 +70,7 @@ uv run bapu-check <任务 id> --part vocals   # 只看一个声部；--json 输�
 ```sh
 uv run bapu-redo <任务 id> guitar                       # 用默认方法重扒，存成候选，和现在的比较
 uv run bapu-redo <任务 id> guitar --method basic_pitch  # 换别的方法
+uv run bapu-redo <任务 id> guitar --method lead         # 只有一条旋律的主音吉他：沿音高曲线扒，能认推弦、滑音
 uv run bapu-redo <任务 id> guitar --bars 5-8            # 只重扒第 5–8 小节
 uv run bapu-redo <任务 id> guitar --apply muscriptor    # 换成这个候选；--apply previous 换回去
 ```

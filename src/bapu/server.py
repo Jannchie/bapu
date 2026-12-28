@@ -23,6 +23,7 @@ from .pipeline import (
     ACCOMPANIMENT,
     EXPORTS,
     MELODY,
+    OVERRIDES,
     Options,
     PartSpec,
     align_lyrics,
@@ -391,7 +392,8 @@ def rearrange(job_id: str, req: Options) -> JSONResponse:
             meta["title"] = req.title
         meta["options"] = _options_json(req)
         # Older readers unpack options directly into the original dataclass.
-        meta["string_overrides"] = meta["options"].pop("string_overrides")
+        for key in OVERRIDES:
+            meta[key] = meta["options"].pop(key)
         try:
             result = arrange(_raw(d), d, options_of(meta), exports=False)
         except ValueError as exc:

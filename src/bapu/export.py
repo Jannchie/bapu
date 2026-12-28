@@ -188,7 +188,7 @@ def build_score(bars: list[Bar], k: Key, bpm: float, title: str, parts: Sequence
                 m.insert(offset, el)
                 if name == chords_on and marks and not ev.tie_end:
                     if link and ev.pitch is not None:
-                        part.insert(0, (spanner.Slur if link == "legato" else spanner.Glissando)(last, el))
+                        part.insert(0, (spanner.Glissando if link == "slide" else spanner.Slur)(last, el))
                     onset = bar.start_beat * TPB + ev.start if ev.pitch is not None else None
                     link = marks[onset].link if onset in marks else None
                 last = el
