@@ -69,4 +69,5 @@ dev = [
 [project.scripts]
 bapu = "bapu.cli:main"
 bapu-server = "bapu.server:main"
+bapu-check = "bapu.check:main"
 bapu-publish = "bapu.publish:main"

@@ -10,7 +10,7 @@ from itertools import pairwise
 
 import numpy as np
 
-from .melody import FRAME
+from .melody import FRAME, runs
 from .notes import Note
 
 NEAR = 0.5  # 离目标音高这么多半音以内算到了
@@ -165,11 +165,10 @@ def _vibrato(n: Note, curve: np.ndarray, c: Contour) -> bool:
     i, j = _frames(n, c)
     ok = c.voiced[i:j] & (np.abs(curve[i:j] - n.pitch) < 1.5)
     # 最长的一段连续有声、在音高附近的
-    edge = np.flatnonzero(np.diff(np.concatenate([[0], ok.astype(int), [0]])))
-    runs = edge.reshape(-1, 2)
-    if not len(runs):
+    held = runs(ok)
+    if not len(held):
         return False
-    a, b = max(runs.tolist(), key=lambda r: r[1] - r[0])
+    a, b = max(held.tolist(), key=lambda r: r[1] - r[0])
     if (b - a) * FRAME < VIBRATO_MIN:
         return False
     x = curve[i + a:i + b]

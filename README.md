@@ -56,6 +56,15 @@ uv run bapu song.mp3 --tempo 0.5      # 速度判成两倍时减半
 uv run bapu song.mp3 --key Eb --shift 1
 ```
 
+核对扒好的谱：拿谱和分轨的录音比，列出可疑的小节、谱上写的音和听到的音，不改谱。
+
+```sh
+uv run bapu-check <任务 id>                 # 每个声部列最可疑的 12 小节
+uv run bapu-check <任务 id> --part vocals   # 只看一个声部；--json 输出全部，--raw 核对另一份转写结果
+```
+
+人声、贝斯对照 CREPE 音高曲线，吉他和关联了原曲的 MIDI 对照 basic-pitch；钢琴和「其他」扒的时候用的就是 basic-pitch，不核对。
+
 首次运行会下载模型权重：SOME 约 435MB 放在 `~/.cache/bapu/some/`；分轨模型放在 `~/.cache/bapu/separator/`（`BS-Roformer-SW.ckpt` 与 `bs_roformer_karaoke_frazer_becruily.ckpt`，由 audio-separator 下载），beat_this 约 80MB 放在 `~/.cache/torch/hub/checkpoints/`。下载卡住时可以用 curl 手动放进对应目录，文件名见报错信息。
 
 吉他转写用 [MuScriptor](https://github.com/muscriptor/muscriptor) medium（约 1.2GB）。它的权重是 **CC BY-NC 4.0（禁止商用）**，在 Hugging Face 上需要先 `uvx hf auth login` 并在 [模型页](https://huggingface.co/MuScriptor/muscriptor-medium) 同意条款；拿不到时吉他自动改用 basic-pitch。
@@ -180,6 +189,20 @@ uv pip install -p .venv/Scripts/python.exe transformers==4.39.3
 | **Viterbi（权重在 00–04 号上调）** | **0.693** | **0.495** | **0.594** |
 
 `scripts/check_alphatex.mjs` 用前端同版本的 alphaTab 检查 alphaTex 能否解析。
+
+### 核对
+
+`scripts/eval_check.py` 测 `bapu-check` 指出错处的能力，按小节算（数据集没有小节线，按 2 秒一段）：
+
+| 对象 | 标记的里面真有错 | 真有错的指出多少 | 错得多的（0.8 秒以上）指出多少 |
+|---|---|---|---|
+| 《耀斑》高潮，没修过的人声 | 85% | 52% | 78% |
+| 《耀斑》全曲，没修过的人声 | 90% | 61% | 83% |
+| MIR-ST500 16 首，YourMT3+ 的结果 | 85% | 15% | 30% |
+
+拿标准答案去核对，人声有 6%、吉他（GuitarSet）有 12% 的段被误报；GuitarSet 里随机改错一成的音（1–3 个半音），94% 能指出。《耀斑》的标准答案是改过的谱，改时多半参考过同一条 CREPE 曲线，数字会偏高。
+
+所以报出来的多半真有问题，没报的不等于没错。MIR-ST500 上漏报多，是因为和标准答案不一样的地方只有小半能从音高曲线听出来，其余是尾音长短、气声，或者曲线反而支持转写的结果。
 
 ### 歌词辅助切分
 

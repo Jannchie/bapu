@@ -16,6 +16,7 @@ from .notes import Note
 
 MODEL_PATH = Path(basic_pitch.__file__).parent / "saved_models/icassp_2022/nmp.onnx"
 N_OVERLAP_FRAMES = 30
+LOWEST = 21  # Posteriors 第 0 列的音高
 
 
 @dataclass

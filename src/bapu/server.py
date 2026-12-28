@@ -30,6 +30,7 @@ from .pipeline import (
     ensure_export,
     load_or_transcribe,
     load_raw,
+    options_of,
     raw_parts,
     read_alignment,
     read_edits,
@@ -75,12 +76,6 @@ def _save_meta(d: Path, meta: dict) -> None:
     (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
 
 
-def _options(meta: dict) -> Options:
-    options = Options(**meta.get("options", {}), title=meta.get("title", ""))
-    options.string_overrides = meta.get("string_overrides", options.string_overrides)
-    return options
-
-
 def _options_json(o: Options) -> dict:
     """存进 meta.json、给前端的编排选项：全部字段带默认值，标题另存"""
     return {k: v for k, v in asdict(o).items() if k != "title"}
@@ -115,7 +110,7 @@ def _run(job_id: str) -> None:
                 raw = load_raw(d)
         progress("编排导出", 0.97)
         with _arrange_lock:
-            arrange(raw, d, _options(read_meta(d)))
+            arrange(raw, d, options_of(read_meta(d)))
         _status[job_id] = {"state": "done", "stage": "完成", "progress": 1}
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
@@ -251,7 +246,7 @@ def _state(job_id: str, meta: dict) -> dict:
 @app.get("/api/jobs/{job_id}")
 def job_status(job_id: str) -> dict:
     m = read_meta(_job_dir(job_id))
-    return {"id": job_id, "title": m.get("title"), "kind": kind_of(m), "options": _options_json(_options(m)), **_state(job_id, m)}
+    return {"id": job_id, "title": m.get("title"), "kind": kind_of(m), "options": _options_json(options_of(m)), **_state(job_id, m)}
 
 
 @app.delete("/api/jobs/{job_id}")
@@ -278,7 +273,7 @@ def job_parts(job_id: str) -> JSONResponse:
     """各声部的名字和原始转写（raw.json 里的音符，手改过的用改后的），按 PARTS 的顺序。哪一版见 analysis 的 notes_version。"""
     d = _job_dir(job_id)
     raw = _raw(d)
-    notes = raw_parts(raw, _options(read_meta(d)))
+    notes = raw_parts(raw, options_of(read_meta(d)))
     edited = read_edits(d)
     return JSONResponse([_part_json(p, notes[p.id], p.id in edited) for p in source_specs(raw) if p.id in notes])
 
@@ -299,7 +294,7 @@ def _set_edit(job_id: str, part: str, notes: list[dict] | None) -> JSONResponse:
     d = _job_dir(job_id)
     _need_raw(d)
     with _arrange_lock:
-        opts = _options(read_meta(d))
+        opts = options_of(read_meta(d))
         try:
             raw = set_edit(d, part, notes, opts)
         except KeyError:
@@ -358,7 +353,7 @@ def _align_job(job_id: str) -> None:
         with _lock:
             align_lyrics(d, progress)
         with _arrange_lock:
-            arrange(_raw(d), d, _options(read_meta(d)), exports=False)
+            arrange(_raw(d), d, options_of(read_meta(d)), exports=False)
         _lyrics_status.pop(job_id, None)
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
@@ -382,7 +377,7 @@ def put_lyrics(job_id: str, req: LyricsIn) -> dict:
         threading.Thread(target=_align_job, args=(job_id,), daemon=True).start()
     else:
         with _arrange_lock:
-            arrange(_raw(d), d, _options(read_meta(d)), exports=False)
+            arrange(_raw(d), d, options_of(read_meta(d)), exports=False)
     return _lyrics_json(job_id, d)
 
 
@@ -398,7 +393,7 @@ def rearrange(job_id: str, req: Options) -> JSONResponse:
         # Older readers unpack options directly into the original dataclass.
         meta["string_overrides"] = meta["options"].pop("string_overrides")
         try:
-            result = arrange(_raw(d), d, _options(meta), exports=False)
+            result = arrange(_raw(d), d, options_of(meta), exports=False)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         _save_meta(d, meta)
@@ -452,7 +447,7 @@ def job_file(job_id: str, name: str) -> FileResponse:
         raise HTTPException(404)
     if name in EXPORTS and (d / "raw.json").exists():
         with _arrange_lock:
-            ensure_export(lambda: _raw(d), d, name, _options(meta))
+            ensure_export(lambda: _raw(d), d, name, options_of(meta))
     path = d / FILES[name]
     if not path.exists():
         raise HTTPException(404, "没有这个文件")

@@ -15,6 +15,17 @@ FRAME = HOP / SR
 CENTS_BIN0 = 1997.3794084376191
 
 
+def loudness(y: np.ndarray, sr: int) -> np.ndarray:
+    """逐帧音量（dB），和 pitch_track 的帧对齐"""
+    rms = librosa.feature.rms(y=y, frame_length=1024, hop_length=int(sr * FRAME))[0]
+    return 20 * np.log10(rms + 1e-6)
+
+
+def runs(mask: np.ndarray) -> np.ndarray:
+    """连续为真的各段 [[起始帧, 结束帧), ...]"""
+    return np.flatnonzero(np.diff(np.concatenate([[0], mask.astype(int), [0]]))).reshape(-1, 2)
+
+
 def _viterbi(probs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """torchcrepe 的 viterbi 解码，音高改用路径所在格附近（±4 格）的概率加权平均。
 

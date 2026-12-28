@@ -15,7 +15,6 @@ from functools import cached_property
 from itertools import pairwise
 from pathlib import Path
 
-import librosa
 import numpy as np
 
 from . import (
@@ -105,6 +104,7 @@ class PartSpec:
     harmony: bool = False  # 估计调性时算进和声
     channel: int | None = None
     chord_weight: float = 0.0  # 和弦识别里的权重，0 为不参与
+    evidence: str | None = None  # 核对（check.py）的依据，要和转写用的模型不同：curve 是 CREPE 音高曲线，poly 是 basic-pitch；None 不核对
 
     @property
     def drums(self) -> bool:
@@ -114,10 +114,10 @@ class PartSpec:
 # 顺序就是转写、MIDI 轨和乐谱轨的顺序
 PARTS = (
     # 主唱旋律，只用 karaoke 模型拆出来的 lead；也排吉他指法，可以当吉他谱弹。音色：合成人声
-    PartSpec("vocals", "人声", "lead", 54, _transcribe_vocal, role="melody", mono=True, tuning=tab.GUITAR),
-    PartSpec("bass", "贝斯", "bass", 33, role="bass", mono=True, range=(24, 60), tuning=tab.BASS, clef="F4"),  # 电贝斯
+    PartSpec("vocals", "人声", "lead", 54, _transcribe_vocal, role="melody", mono=True, tuning=tab.GUITAR, evidence="curve"),
+    PartSpec("bass", "贝斯", "bass", 33, role="bass", mono=True, range=(24, 60), tuning=tab.BASS, clef="F4", evidence="curve"),  # 电贝斯
     # 过载吉他
-    PartSpec("guitar", "吉他", "guitar", 29, _transcribe_guitar, tuning=tab.GUITAR, harmony=True, chord_weight=1.0),
+    PartSpec("guitar", "吉他", "guitar", 29, _transcribe_guitar, tuning=tab.GUITAR, harmony=True, chord_weight=1.0, evidence="poly"),
     PartSpec("piano", "钢琴", "piano", 0, range=(21, 108), harmony=True, chord_weight=1.0),
     # other 里常混着旋律乐器、合成器音效，和弦识别里降权。音色：弦乐
     PartSpec("other", "其他", "other", 48, range=(28, 100), harmony=True, chord_weight=0.5),
@@ -242,6 +242,13 @@ class Options:
     fewer_shifts: bool = True
     fewer_skips: bool = True
     string_overrides: dict[str, int] = field(default_factory=dict)
+
+
+def options_of(meta: dict) -> Options:
+    """meta.json 里存着的编排选项"""
+    options = Options(**meta.get("options", {}), title=meta.get("title", ""))
+    options.string_overrides = meta.get("string_overrides", options.string_overrides)
+    return options
 
 
 def _use_detail(raw: dict, opts: Options | None) -> bool:
@@ -750,8 +757,7 @@ def save_contour(out_dir: str | Path, y: np.ndarray, sr: int,
     转写时已经算过的 f0、onset 传进来，没有才算。"""
     midi, conf = melody.pitch_track(y, sr) if f0 is None else f0
     onset = vocal.onset_envelope(y, sr) if onset is None else onset
-    rms = librosa.feature.rms(y=y, frame_length=1024, hop_length=int(sr * melody.FRAME))[0]
-    data = {"midi": midi, "conf": conf, "onset": onset, "db": 20 * np.log10(rms + 1e-6)}
+    data = {"midi": midi, "conf": conf, "onset": onset, "db": melody.loudness(y, sr)}
     np.savez_compressed(Path(out_dir) / LEAD_F0, **{k: v.astype(np.float32) for k, v in data.items()})
 
 
