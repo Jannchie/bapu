@@ -6,34 +6,27 @@ import { scheme } from '../scheme'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { Analysis, JobOptions } from '../api'
 import { barAt, now } from '../clock'
+import { along, cursorPath, moveTo, TimeCursorHandler, type MasterBarBounds, type Path } from '../cursor'
 import { engine } from '../engine'
 import { fretboardOn, isStringed, type Position } from '../fretboard'
-import { A4_WIDTH, colors, DEFAULT_FORMS, FORMS, fonts, INK, paper, recolor, rhythmElsewhere, rhythmMode, saveGp, showForms, sizing, toggle, type Form } from '../score-look'
+import { A4_WIDTH, colors, DEFAULT_FORMS, FORMS, fonts, INK, noteSize, paper, paperWidth, recolor, rhythmElsewhere, rhythmMode, saveGp, showForms, sizing, toggle, type Form } from '../score-look'
 import { glide, scrollParent, stopGlide } from '../scroll'
 import Fretboard from './Fretboard.vue'
-
-type Handler = alphaTab.ToNextBeatAnimatingCursorHandler
-type MasterBarBounds = alphaTab.rendering.MasterBarBounds
+import LayoutMenu from './LayoutMenu.vue'
 
 /**
- * 光标按时间走，不用 alphaTab 的逐拍过渡动画：每帧按引擎时间摆（moveCursor），
- * 从一个音的起点走到下一个音的起点（cursorPath），音响起那一刻正好在音符上，跨小节连续不跳。
- * Follow the engraved positions even when accidentals or fret numbers need extra space.
- * alphaTab 每拍调一次 place / transitionBeatCursor，这里只记下光标元素，再按当前时间摆一次。
+ * 光标按时间走：每帧按引擎时间摆（moveCursor），见 cursor.ts。小节高亮还由 alphaTab 换，换的时候告诉这边
  */
-class TimeCursorHandler extends alphaTab.ToNextBeatAnimatingCursorHandler {
+class BarCursorHandler extends TimeCursorHandler {
   /** 光标进了另一个小节（播放走到、拖动、点音符） */
   onBar?: (bar: MasterBarBounds) => void
   /** 当前小节的高亮换了位置；sameRow 为真时是同一行里挪过去，可以滑 */
   onBarMove?: (sameRow: boolean) => void
-  /** 拿到了（或换了）光标元素：按当前时间摆一次 */
-  onBeatCursor?: () => void
-  beatCursor: Parameters<Handler['placeBeatCursor']>[0] | null = null
 
   private bar = -1
   private row = Number.NaN
 
-  override placeBarCursor(...[cursor, bounds]: Parameters<Handler['placeBarCursor']>) {
+  override placeBarCursor(...[cursor, bounds]: Parameters<TimeCursorHandler['placeBarCursor']>) {
     const bar = bounds.barBounds.masterBarBounds
     this.onBarMove?.(bar.visualBounds.y === this.row)
     this.row = bar.visualBounds.y
@@ -43,22 +36,13 @@ class TimeCursorHandler extends alphaTab.ToNextBeatAnimatingCursorHandler {
       this.onBar?.(bar)
     }
   }
-
-  override placeBeatCursor(...[cursor]: Parameters<Handler['placeBeatCursor']>) {
-    this.beatCursor = cursor
-    this.onBeatCursor?.()
-  }
-
-  override transitionBeatCursor(...[cursor]: Parameters<Handler['transitionBeatCursor']>) {
-    this.placeBeatCursor(cursor, undefined as never, 0)
-  }
 }
 
 /**
  * 乐谱，alphaTab 画。来源是 analysis.json 的 alphatex：每个声部一轨（人声、贝斯、吉他、钢琴、其他），
  * 选哪些声部、用什么形式（五线 / 六线 / 简谱，可叠加）都在这里切换，不用重新编排。
  * 六线谱只有弦乐器轨有（人声也排了吉他指法）；没有调弦的轨只选了六线时退回五线。
- * 光标跟着引擎走：每个小节的起点按 analysis.bars[i].time 做同步点（谱里第 i 小节就是分析里的第 i 小节），
+ * 光标跟着引擎走：每一拍按 analysis.grid.beats 做同步点（谱里第 i 小节就是分析里的第 i 小节），
  * alphaTab 用外部媒体模式，只读时间、点音符时请引擎 seek，自己不出声。它的播放状态也跟着引擎：
  * 只有它认为在播放时才高亮当前音符、用过渡动画挪光标。
  * 滚动自己管：播放时把当前这一行滚到视口偏上的位置，暂停时只在光标跳到看不见的地方才滚；重新排版后原来看的那一行留在原处。
@@ -219,6 +203,7 @@ function fit(settings: alphaTab.Settings, width: number, measure = false): boole
       margin = Math.min(padX, Math.max(MIN_PAIR_MARGIN, Math.floor((width - pairWidth * scale) / 2)))
     }
   }
+  scale *= noteSize.value / 100
   if (!rotate && display.scale === scale && display.padding[0] === margin && display.padding[1] === padY) return false
   display.scale = scale
   display.padding = [margin, padY]
@@ -236,12 +221,23 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** 每小节各拍的起点（秒），最后多一个小节的终点。录音里的拍子有快有慢，小节内也不能当匀速 */
+const beatTimes = computed(() => {
+  const { bars, grid, duration } = props.analysis
+  return bars.map((bar, i) => {
+    const end = Math.max(bar.time, bars[i + 1]?.time ?? duration)
+    const inner = grid.beats.slice(bar.start_beat + 1, bar.start_beat + bar.beats)
+    const times = [bar.time, ...inner, end]
+    if (times.length === bar.beats + 1 && times.every((t, k) => !k || t >= times[k - 1])) return times
+    return Array.from({ length: bar.beats + 1 }, (_, k) => bar.time + ((end - bar.time) * k) / bar.beats)
+  })
+})
+
 function applySync(s: alphaTab.model.Score) {
-  const bars = props.analysis.bars
-  const n = Math.min(s.masterBars.length, bars.length)
-  const points = []
-  for (let i = 0; i < n; i++)
-    points.push({ barIndex: i, barPosition: 0, barOccurence: 0, millisecondOffset: Math.max(0, bars[i].time * 1000) })
+  const points = beatTimes.value.slice(0, s.masterBars.length).flatMap((times, barIndex) =>
+    times.slice(0, -1).map((t, k) => ({
+      barIndex, barPosition: k / (times.length - 1), barOccurence: 0, millisecondOffset: Math.max(0, t * 1000),
+    })))
   s.applyFlatSyncPoints(points)
 }
 
@@ -329,50 +325,39 @@ function output(): alphaTab.synth.IExternalMediaSynthOutput | null {
   return o && 'updatePosition' in o ? o : null
 }
 
-const cursor = new TimeCursorHandler()
+const cursor = new BarCursorHandler()
 
 function push() {
   // 停在第一小节之前（曲首的空白）时按第一小节算：那里没有拍子，alphaTab 重新排版后不会更新小节高亮
-  const t = engine.state.playing ? engine.time() : Math.max(engine.time(), props.analysis.bars[0]?.time ?? 0)
+  const t = engine.state.playing ? engine.heard() : Math.max(engine.time(), props.analysis.bars[0]?.time ?? 0)
   output()?.updatePosition(t * 1000)
   moveCursor()
 }
 
-/**
- * 小节 mb 里光标经过的点：[小节内的拍位置 0–1, x]。每个音的起点各一个（各声部、各谱表的拍合在一起），
- * 最后一个是下一小节第一个音（行尾小节取小节线再往右、和开头同样远）。
- * 光标在点之间按时间插值：每个音响起那一刻正好在音符上，和高亮对齐；跨小节连续不跳
- */
-const cursorPaths = new WeakMap<alphaTab.rendering.BoundsLookup, Map<number, [number, number][]>>()
-function cursorPath(lookup: alphaTab.rendering.BoundsLookup, mb: MasterBarBounds): [number, number][] {
+/** 小节 mb 里光标经过的点，位置是小节内的比例。各声部、各谱表的拍合在一起 */
+const cursorPaths = new WeakMap<alphaTab.rendering.BoundsLookup, Map<number, Path>>()
+function pathOf(lookup: alphaTab.rendering.BoundsLookup, mb: MasterBarBounds): Path {
   let byBar = cursorPaths.get(lookup)
   if (!byBar) cursorPaths.set(lookup, (byBar = new Map()))
   let path = byBar.get(mb.index)
-  if (path) return path
-  const v = mb.visualBounds
-  const first = (o: MasterBarBounds) => o.bars[0]?.beats[0]?.onNotesX ?? o.visualBounds.x
-  const ticks = api_.value?.score?.masterBars[mb.index]?.calculateDuration() || 1
-  const at = new Map<number, number>()
-  for (const bar of mb.bars) {
-    for (const b of bar.beats) {
-      const pos = b.beat.playbackStart / ticks
-      if (pos < 1 && !at.has(pos)) at.set(pos, b.onNotesX)
-    }
+  if (!path) {
+    const ticks = api_.value?.score?.masterBars[mb.index]?.calculateDuration() || 1
+    const starts = mb.bars.flatMap(bar => bar.beats.map((b): [number, number] => [b.beat.playbackStart / ticks, b.onNotesX]))
+    byBar.set(mb.index, (path = cursorPath(lookup, mb, starts, 1)))
   }
-  if (!at.has(0)) at.set(0, first(mb))
-  const next = lookup.findMasterBarByIndex(mb.index + 1)
-  at.set(1, next && next.visualBounds.y === v.y ? first(next) : v.x + v.w + (first(mb) - v.x))
-  path = [...at].sort((p, q) => p[0] - q[0])
-  byBar.set(mb.index, path)
   return path
 }
 
-/** 第 t 秒在谱上的位置：第几小节，和在小节里走了几成（按小节的起止时间，也就是 alphaTab 的同步点） */
+/** 第 t 秒在谱上的位置：第几小节，和在小节里走了几成（按每一拍的时间，也就是 alphaTab 的同步点） */
 function locate(t: number): [bar: number, part: number] {
   const bars = props.analysis.bars
   const i = Math.max(0, barAt(bars, t))
-  const end = bars[i + 1]?.time ?? props.analysis.duration
-  return [i, Math.min(1, Math.max(0, (t - bars[i].time) / (end - bars[i].time || 1)))]
+  const times = beatTimes.value[i]
+  const beats = times.length - 1
+  let k = 0
+  while (k < beats - 1 && times[k + 1] <= t) k++
+  const part = Math.min(1, Math.max(0, (t - times[k]) / (times[k + 1] - times[k] || 1)))
+  return [i, (k + part) / beats]
 }
 
 /** 指板图用的位置 */
@@ -382,22 +367,15 @@ function position(): Position | null {
   return { bar, tick: part * (score.value?.masterBars[bar]?.calculateDuration() ?? 0), ahead: [0, 1, 2, 3, 4].map(i => bar + i) }
 }
 
-/** 按引擎时间摆光标：小节内的拍位置在 cursorPath 上插值 */
+/** 按引擎时间摆光标 */
 function moveCursor() {
   const c = cursor.beatCursor
   const lookup = api_.value?.boundsLookup
   if (!c || !lookup || !props.analysis.bars.length) return
-  const [i, pos] = locate(engine.time())
+  const [i, pos] = locate(engine.heard())
   const mb = lookup.findMasterBarByIndex(i)
   if (!mb) return
-  const path = cursorPath(lookup, mb)
-  let k = 1
-  while (k < path.length - 1 && path[k][0] <= pos) k++
-  const [p0, x0] = path[k - 1]
-  const [p1, x1] = path[k]
-  const x = x0 + ((pos - p0) / (p1 - p0 || 1)) * (x1 - x0)
-  c.transitionToX(0, x)
-  c.setBounds(x, mb.visualBounds.y, 1, mb.visualBounds.h)
+  moveTo(c, mb, along(pathOf(lookup, mb), pos))
 }
 
 /**
@@ -718,6 +696,7 @@ watch(forms, f => {
   localStorage.setItem('bapu.scoreForms', JSON.stringify(f))
   requestRender()
 })
+watch(noteSize, requestRender)
 // 夜间模式换纸：把新颜色写进设置重画，实例和谱都不动
 watch(scheme, () => {
   const a = api_.value
@@ -754,7 +733,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="score score-paper-host">
+  <div class="score score-paper-host" :data-paper="paperWidth">
     <!-- 声部、形式放在页面顶上视图切换的那一排（App 的 #view-tools），跟着页头粘在顶上 -->
     <Teleport v-if="state === 'ready'" to="#view-tools" defer>
     <div class="score__tools">
@@ -785,6 +764,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <button type="button" class="chip" :aria-pressed="fretboardOn && anyStringed" :disabled="!anyStringed" @click="fretboardOn = !fretboardOn">指板</button>
+      <LayoutMenu :host="surface?.parentElement" />
       <button v-if="canEdit" type="button" class="chip" :aria-pressed="editing" :disabled="busy" @click="toggleEditor">
         {{ editing ? '完成指法' : '编辑指法' }}
       </button>

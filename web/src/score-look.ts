@@ -1,4 +1,5 @@
 import * as alphaTab from '@coderline/alphatab'
+import { ref, watch } from 'vue'
 import { scheme } from './scheme'
 
 /** 乐谱的样子：谱纸、墨色、字体、缩放。扒出来的谱（ScoreView）和打开的 Guitar Pro 文件（GpView）共用 */
@@ -157,13 +158,34 @@ export const A4_WIDTH = (210 * 96) / 25.4
 
 /** 纸最多放大到 A4 的几倍（和 style.css 里 .score-paper 的最大宽度对上） */
 const MAX_ZOOM = 1.35
+
+/** 谱纸的宽度：A4 最多放大到 MAX_ZOOM 倍；铺满不设上限 */
+export const PAPER_WIDTHS = [
+  { value: 'a4', label: 'A4' },
+  { value: 'full', label: '铺满' },
+] as const
+export type PaperWidth = (typeof PAPER_WIDTHS)[number]['value']
+/** 音符大小，相对自动算出的大小的百分比 */
+export const NOTE_SIZES = [70, 80, 90, 100, 110, 120, 130, 140, 150, 160]
+
+/** 两种谱面共用，跨曲子记住 */
+export const paperWidth = ref<PaperWidth>(localStorage.getItem('bapu.paperWidth') === 'full' ? 'full' : 'a4')
+const savedSize = Number(localStorage.getItem('bapu.noteSize'))
+export const noteSize = ref(NOTE_SIZES.includes(savedSize) ? savedSize : 100)
+watch(paperWidth, v => localStorage.setItem('bapu.paperWidth', v))
+watch(noteSize, v => localStorage.setItem('bapu.noteSize', String(v)))
+
+/** 容器比放大到头的 A4 还宽，选铺满才有区别 */
+export const paperRoom = (host?: HTMLElement | null) => !!host && host.clientWidth > A4_WIDTH * MAX_ZOOM + 1
+
 /** Use smaller margins on phones. */
 const NARROW = 520
 
 /**
  * 缩放和页边跟着纸的宽度走。屏幕上按 96dpi 画的 A4 比真纸看着小，所以窗口放得下时把整张纸按比例放大：
  * 字号、页边一起放大，换算成谱面单位的可用宽度不变，每行几个小节也不变，就是一张放大了的 A4。
- * 比例取 0.05 一档，拖窗口时不用每个像素都重排。窄屏上纸比 A4 窄，页边收窄，不然一行只放得下一个小节
+ * 比例取 0.05 一档，拖窗口时不用每个像素都重排。窄屏上纸比 A4 窄，页边收窄，不然一行只放得下一个小节。
+ * 纸「铺满」时可以比放大到头的 A4 还宽，字号不再变大，多出的宽度用来多放小节。这里不含用户选的音符大小（noteSize）
  */
 export function sizing(width: number): [scale: number, padX: number, padY: number] {
   if (width < NARROW) return [0.85, 12, 16]

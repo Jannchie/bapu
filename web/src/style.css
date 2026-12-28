@@ -30,7 +30,7 @@
 
 /*
  * 谱纸（ScoreView、GpView）：一张 A4，宽高比 210:297，谱短也至少有一页高。放得下时按比例放大，
- * 最多 1.35 倍（score-look.ts 的 MAX_ZOOM）；窄屏上跟着变窄。
+ * 最多 1.35 倍（score-look.ts 的 MAX_ZOOM）；窄屏上跟着变窄。「铺满」时占满整个容器的宽度。
  */
 .score-paper-host {
   container-type: inline-size;
@@ -52,6 +52,10 @@
   background: var(--paper);
   border: 1px solid var(--line);
   border-radius: 2px;
+}
+
+.score-paper-host[data-paper='full'] .score-paper {
+  width: 100%;
 }
 
 .score-paper .at-surface {

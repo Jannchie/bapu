@@ -6,12 +6,15 @@ import { hasOpenLayer, RButton, RPopover, RSegmented, RSelect, useSidebar, vTool
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { api as server, type BarWarning, type ScoreAudio } from '../api'
 import { fmtTime } from '../clock'
+import { along, cursorPath, moveTo, SynthClock, TimeCursorHandler, type Path } from '../cursor'
 import { fretboardOn, isStringed, type Position } from '../fretboard'
 import { nextRate, RATE_OPTIONS } from '../engine'
-import { colors, DEFAULT_FORMS, FORMS, fonts, paper, recolor, rhythmMode, saveGp, showForms, sizing, toggle, type Form } from '../score-look'
+import { colors, DEFAULT_FORMS, FORMS, fonts, noteSize, paper, paperWidth, recolor, rhythmMode, saveGp, showForms, sizing, toggle, type Form } from '../score-look'
 import { scheme } from '../scheme'
 import { glide, scrollParent } from '../scroll'
+import { SmoothTime } from '../smooth'
 import Fretboard from './Fretboard.vue'
+import LayoutMenu from './LayoutMenu.vue'
 
 /**
  * 打开的 Guitar Pro 文件，或由 PDF 转成的 alphaTex（这时有 warnings：自检没通过的小节）。
@@ -92,7 +95,7 @@ function strikeSlideTargets(load: () => void) {
 function fit(width: number) {
   if (!api || width <= 0) return
   const [scale, padX, padY] = sizing(width)
-  api.settings.display.scale = scale
+  api.settings.display.scale = (scale * noteSize.value) / 100
   api.settings.display.padding = [padX, padY]
   api.updateSettings()
 }
@@ -130,6 +133,8 @@ function mount() {
       outputMode: alphaTab.PlayerOutputMode.WebAudioScriptProcessor,
       soundFont: soundFontUrl,
       enableCursor: true,
+      // 音符什么时候亮由 light() 管，和竖条同一个时间
+      enableElementHighlighting: false,
       enableUserInteraction: true,
       scrollElement: scrollParent(el) ?? undefined,
       // 刚打开时停在标题那里，动过播放位置才跟着滚，见 follow()
@@ -137,24 +142,36 @@ function mount() {
     },
   } as never)
   api = a
+  cursor.onBeatCursor = place
+  a.customCursorHandler = cursor
   const load = a.loadMidiForScore.bind(a)
   a.loadMidiForScore = () => strikeSlideTargets(load)
   a.resize.on(e => fit(e.newWidth))
+  a.postRenderFinished.on(restorePlace)
   a.playerReady.on(() => {
     st.ready = true
     applyPlayback()
     // 这个事件之后 alphaTab 还会把位置清零，等它做完
     queueMicrotask(resume)
   })
-  a.playerStateChanged.on(e => (st.playing = e.state === alphaTab.synth.PlayerState.Playing))
+  a.playerStateChanged.on(e => {
+    const paused = st.playing && !e.stopped && e.state === alphaTab.synth.PlayerState.Paused
+    st.playing = e.state === alphaTab.synth.PlayerState.Playing
+    clock.reset()
+    if (paused && !pending && !unaligned.value) toBeat()
+  })
   a.midiLoaded.on(e => (st.end = e.endTime / 1000))
   a.playerPositionChanged.on(e => {
     st.time = e.currentTime / 1000
     st.end = e.endTime / 1000
-    const index = barIndex(e.currentTick)
-    const at = bars()[index]
-    st.bar = at?.masterBar.index ?? 0
-    played.value = { index, tick: Math.max(0, e.currentTick - (at?.start ?? 0)) }
+    st.bar = bars()[barIndex(e.currentTick)]?.masterBar.index ?? 0
+    const time = convert(e.currentTick, 0)
+    if (e.isSeek) {
+      clock.reset()
+      heard = time
+    } else if (st.playing) {
+      clock.report(time, st.rate)
+    }
     if (seeking && e.isSeek) {
       seeking = false
       reveal()
@@ -195,28 +212,149 @@ function position(): Position | null {
   return { bar: ahead[0] ?? 0, tick, ahead }
 }
 
-/** 每个小节（反复的按演奏顺序展开）的起点落在录音的哪里。片段示范的开头几小节在录音之前，是负数 */
-function syncPoints({ offset, scale }: ScoreAudio) {
-  const seen = new Map<number, number>()
-  const points: alphaTab.model.FlatSyncPoint[] = []
+type PlayedBar = ReturnType<typeof bars>[number]
+
+/** 曲子的时间表：按演奏顺序每个小节的起点、每处变速（末尾加终点）在第几 tick、第几秒（原速） */
+const timelines = new WeakMap<object, [tick: number, time: number][]>()
+function timeline() {
+  const cache = api?.tickCache
+  if (!cache) return []
+  let points = timelines.get(cache)
+  if (points) return points
+  points = []
   let time = 0
   let tempo = 120
-  const add = (barIndex: number, barPosition: number, barOccurence: number) =>
-    points.push({ barIndex, barPosition, barOccurence, millisecondOffset: ((offset ?? 0) + time * scale) * 1000 })
   for (const bar of bars()) {
-    const index = bar.masterBar.index
-    const nth = seen.get(index) ?? 0
-    seen.set(index, nth + 1)
-    add(index, 0, nth)
+    points.push([bar.start, time])
     let tick = bar.start
     for (const change of [...bar.tempoChanges, { tick: bar.end, tempo: 0 }]) {
       time += ((change.tick - tick) / 960) * (60 / tempo)
       tick = change.tick
       tempo = change.tempo || tempo
+      points.push([tick, time])
     }
-    if (bar === bars().at(-1)) add(index, 1, nth)
+  }
+  timelines.set(cache, points)
+  return points
+}
+/** 在时间表里从一栏查另一栏：0 是 tick，1 是秒 */
+function convert(value: number, from: 0 | 1): number {
+  const points = timeline()
+  if (points.length < 2) return 0
+  const to = from ? 0 : 1
+  let lo = 0
+  let hi = points.length - 1
+  while (lo < hi - 1) {
+    const mid = (lo + hi) >> 1
+    if (points[mid][from] <= value) lo = mid
+    else hi = mid
+  }
+  const [a, b] = [points[lo], points[hi]]
+  const part = Math.min(1, Math.max(0, (value - a[from]) / (b[from] - a[from] || 1)))
+  return a[to] + part * (b[to] - a[to])
+}
+
+/** 每个小节（反复的按演奏顺序展开）的起点落在录音的哪里。片段示范的开头几小节在录音之前，是负数 */
+function syncPoints({ offset, scale }: ScoreAudio) {
+  const seen = new Map<number, number>()
+  const points: alphaTab.model.FlatSyncPoint[] = []
+  const add = (barIndex: number, barPosition: number, barOccurence: number, tick: number) =>
+    points.push({ barIndex, barPosition, barOccurence, millisecondOffset: ((offset ?? 0) + convert(tick, 0) * scale) * 1000 })
+  for (const bar of bars()) {
+    const index = bar.masterBar.index
+    const nth = seen.get(index) ?? 0
+    seen.set(index, nth + 1)
+    add(index, 0, nth, bar.start)
+    if (bar === bars().at(-1)) add(index, 1, nth, bar.end)
   }
   return points
+}
+
+/** 竖条和小节高亮的元素，alphaTab 每拍给一次；位置由 frame() 摆 */
+class GpCursorHandler extends TimeCursorHandler {
+  barCursor: Parameters<TimeCursorHandler['placeBarCursor']>[0] | null = null
+  override placeBarCursor(...[cursor]: Parameters<TimeCursorHandler['placeBarCursor']>) {
+    this.barCursor = cursor
+  }
+}
+const cursor = new GpCursorHandler()
+const clock = new SynthClock()
+const audioTime = new SmoothTime()
+/** 听到曲子的第几秒（原速下的秒数） */
+let heard = 0
+
+function hearNow() {
+  if (!st.playing) return
+  const audio = recording.value && audioElement()
+  if (recording.value) {
+    if (!audio || unaligned.value) return
+    const t = (audioTime.read(audio.currentTime, audio.playbackRate) - (recording.value.offset ?? 0)) / recording.value.scale
+    // 小的倒退是报时的误差，大的是真的跳了
+    if (t > heard || heard - t > 0.3) heard = Math.max(0, t)
+    return
+  }
+  const output = api?.player?.output as { context?: AudioContext | null } | undefined
+  heard = Math.max(heard, clock.heard(st.rate, output?.context) ?? 0)
+}
+
+const paths = new WeakMap<object, Map<PlayedBar, Path>>()
+function pathOf(lookup: alphaTab.rendering.BoundsLookup, list: PlayedBar[], index: number) {
+  let byBar = paths.get(lookup)
+  if (!byBar) paths.set(lookup, (byBar = new Map()))
+  const bar = list[index]
+  const known = byBar.get(bar)
+  const mb = lookup.findMasterBarByIndex(bar.masterBar.index)
+  if (known || !mb) return known
+  const starts: [number, number][] = []
+  // 用演奏时的起点：装饰音、摇摆节奏和谱面上写的位置不同
+  for (let slot = bar.firstBeat; slot; slot = slot.nextBeat) {
+    for (const { beat, playbackStart } of slot.highlightedBeats) {
+      const at = beat.voice.bar.index === mb.index && playbackStart === slot.start ? lookup.findBeat(beat) : null
+      if (at) starts.push([slot.start, at.onNotesX])
+    }
+  }
+  const next = list[index + 1]?.masterBar.index
+  const path = cursorPath(lookup, mb, starts, bar.end - bar.start, next)
+  byBar.set(bar, path)
+  return path
+}
+
+/** 正在响的拍，和它亮着的音符 */
+let lit: { slot: unknown; lookup: unknown; elements: Element[] } = { slot: null, lookup: null, elements: [] }
+function light(slot: PlayedBar['firstBeat'], lookup: unknown) {
+  if (lit.slot === slot && lit.lookup === lookup) return
+  for (const el of lit.elements) el.classList.remove('at-highlight')
+  // alphaTab 给每一拍的图形加了 b + id 的 class
+  const elements = slot?.highlightedBeats.flatMap(({ beat }) => [...surface.value?.getElementsByClassName(`b${beat.id}`) ?? []]) ?? []
+  for (const el of elements) el.classList.add('at-highlight')
+  lit = { slot, lookup, elements }
+}
+
+let frameId = 0
+/** 每帧：竖条、小节高亮、亮着的音符都按听到的时间摆 */
+function frame() {
+  frameId = requestAnimationFrame(frame)
+  hearNow()
+  place()
+}
+function place() {
+  const list = bars()
+  const lookup = api?.boundsLookup
+  if (!list.length || !lookup) return
+  const at = convert(heard, 1)
+  const index = barIndex(at)
+  const bar = list[index]
+  const tick = Math.max(0, at - bar.start)
+  if (played.value.index !== index || played.value.tick !== tick) played.value = { index, tick }
+  const mb = lookup.findMasterBarByIndex(bar.masterBar.index)
+  const path = pathOf(lookup, list, index)
+  if (!mb || !path) return
+  if (cursor.beatCursor) moveTo(cursor.beatCursor, mb, along(path, tick))
+  const v = mb.visualBounds
+  cursor.barCursor?.setBounds(v.x, v.y, v.w, v.h)
+  let slot = st.playing && !unaligned.value ? bar.firstBeat : null
+  while (slot && slot.end <= tick) slot = slot.nextBeat
+  light(slot, lookup)
 }
 
 const recordings = new Map<string, Uint8Array>()
@@ -224,6 +362,18 @@ const recordings = new Map<string, Uint8Array>()
 let pending: { tick: number; range: alphaTab.synth.PlaybackRange | null; playing: boolean } | null = null
 /** 最后一次点的声音：录音还在下载时又点了别的，以后点的为准 */
 let wanted = ''
+/**
+ * 暂停后停在正在响的那一拍开头，接着放时这个音重新响。
+ * alphaTab 自己也会这么对，但有的拍它查不到就回到曲首，反复的小节总回到第一遍
+ */
+function toBeat() {
+  const { index, tick } = played.value
+  const bar = bars()[index]
+  if (!api || !bar) return
+  let slot = bar.firstBeat
+  while (slot?.nextBeat && slot.nextBeat.start <= tick) slot = slot.nextBeat
+  api.tickPosition = bar.start + (slot?.start ?? 0)
+}
 /** 换出声的东西：合成器或一条录音。从原来的位置接着放 */
 async function setSource(id: string) {
   const s = score.value
@@ -319,6 +469,30 @@ function reveal() {
   const top = surface.value.getBoundingClientRect().top - scroller.getBoundingClientRect().top
   glide(scroller, scroller.scrollTop + top + row.y + api.settings.player.scrollOffsetY)
 }
+
+/** 版面变了、还没重排好时：眼前那一行的第一个小节，和它离页头的距离 */
+let kept: { bar: number; offset: number } | null = null
+const shownTop = () => (head.value?.getBoundingClientRect().bottom ?? 0) - (surface.value?.getBoundingClientRect().top ?? 0)
+/** 重排之前记住眼前是哪一行：竖条那一行露着就用它，不然用最上面那一行。谱面开头还露着时不用管 */
+function keepPlace() {
+  const lookup = api?.boundsLookup
+  if (!lookup || !surface.value || kept) return
+  const top = shownTop()
+  if (top <= 0) return
+  const bottom = top + scrollParent(surface.value).clientHeight
+  const systems = lookup.staffSystems
+  const current = systems.find(s => s.bars.some(b => b.index === st.bar))
+  const row = current && current.visualBounds.y >= top && current.visualBounds.y < bottom
+    ? current
+    : systems.find(s => s.visualBounds.y + s.visualBounds.h > top)
+  if (row) kept = { bar: current === row ? st.bar : row.bars[0].index, offset: row.visualBounds.y - top }
+}
+/** 重排之后把那一行放回原处 */
+function restorePlace() {
+  const row = kept && api?.boundsLookup?.findMasterBarByIndex(kept.bar)?.staffSystemBounds
+  if (kept && row && surface.value) scrollParent(surface.value).scrollTop += row.visualBounds.y - shownTop() - kept.offset
+  kept = null
+}
 function playPause() {
   if (!st.playing) follow()
   api?.playPause()
@@ -378,6 +552,13 @@ watch(() => st.loop, v => api && (api.isLooping = v))
 watch(() => st.metronome, v => api && !source.value && (api.metronomeVolume = v ? 1 : 0))
 watch(() => st.countIn, v => api && !source.value && (api.countInVolume = v ? 1 : 0))
 watch([shown, forms], render)
+watch(noteSize, () => {
+  keepPlace()
+  fit(surface.value?.clientWidth ?? 0)
+  render()
+})
+// 纸宽变了 alphaTab 自己会重排，这里只记住位置
+watch(paperWidth, keepPlace)
 watch(scheme, () => {
   if (!api) return
   recolor(api.settings)
@@ -400,9 +581,11 @@ function onKey(e: KeyboardEvent) {
 
 onMounted(() => {
   mount()
+  frameId = requestAnimationFrame(frame)
   window.addEventListener('keydown', onKey, true)
 })
 onBeforeUnmount(() => {
+  cancelAnimationFrame(frameId)
   window.removeEventListener('keydown', onKey, true)
   api?.destroy()
   api = null
@@ -451,6 +634,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <button type="button" class="chip" :aria-pressed="fretboardOn && anyStringed" :disabled="!anyStringed" @click="fretboardOn = !fretboardOn">指板</button>
+          <LayoutMenu :host="surface?.parentElement" />
         </div>
       </div>
       <div class="page-body">
@@ -459,7 +643,7 @@ onBeforeUnmount(() => {
           <p class="empty-title">这个文件读不出来</p>
           <p class="empty-text">{{ failed }}</p>
         </div>
-        <div v-show="!failed" class="score-paper-host" :class="{ 'gp--unaligned': unaligned }"><div ref="surface" class="score-paper" /></div>
+        <div v-show="!failed" class="score-paper-host" :class="{ 'gp--unaligned': unaligned }" :data-paper="paperWidth"><div ref="surface" class="score-paper" /></div>
         <Fretboard v-if="score && fretboardOn" :tracks="shownTracks" :position="position" :playing="st.playing" />
       </div>
     </div>

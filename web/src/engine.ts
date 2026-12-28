@@ -2,6 +2,7 @@ import { reactive } from 'vue'
 import { Soundfont } from 'smplr'
 import SignalsmithStretch, { type StretchNode } from 'signalsmith-stretch'
 import { api, type Analysis, type AudioFile, type Part } from './api'
+import { SmoothTime } from './smooth'
 
 /**
  * 播放引擎：原曲 + 各分轨 + 各声部的 MIDI（采样音色）+ 节拍器，全部走同一个 AudioContext，采样级同步。
@@ -183,6 +184,10 @@ export class Engine {
   private delay = this.ctx.createDelay(2)
   /** 现在这次播放出声比排程晚多少秒：变调节点的延迟，原速时为 0 */
   private latency = 0
+  /** 声卡、蓝牙耳机的出声延迟（秒），见 heard() */
+  private outputLag = 0
+  private lagAt = 0
+  private smooth = new SmoothTime()
 
   constructor() {
     this.delay.connect(this.ctx.destination)
@@ -338,6 +343,18 @@ export class Engine {
     if (!this.state.playing) return this.offset
     const t = this.offset + Math.max(0, this.ctx.currentTime - this.startedAt - this.latency) * this.state.rate
     return Math.max(0, Math.min(t, this.state.duration))
+  }
+
+  /** 耳朵听到的是第几秒，每帧都在走：time() 再减掉出声延迟。画面跟这个走 */
+  heard(): number {
+    if (!this.state.playing) return this.offset
+    // 报的延迟会跳，按真实时间慢慢靠过去，不让画面倒退
+    const now = performance.now()
+    const most = Math.min(now - this.lagAt, 50) * 0.0003
+    this.lagAt = now
+    this.outputLag += Math.max(-most, Math.min(most, (this.ctx.outputLatency || 0) - this.outputLag))
+    const at = this.smooth.read(this.ctx.currentTime) - this.startedAt - this.latency - this.outputLag
+    return Math.min(this.offset + Math.max(0, at) * this.state.rate, this.state.duration)
   }
 
   private synth(id: string, n: MidiNote, time: number) {

@@ -1,11 +1,11 @@
 import { ref } from 'vue'
 import { engine } from './engine'
 
-/** 每帧刷新的播放位置（秒）。 */
+/** 每帧刷新的播放位置（秒），耳朵听到的那一刻 */
 export const now = ref(0)
 
 function tick() {
-  now.value = engine.time()
+  now.value = engine.heard()
   requestAnimationFrame(tick)
 }
 requestAnimationFrame(tick)
