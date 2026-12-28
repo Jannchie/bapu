@@ -2,7 +2,7 @@ import { reactive } from 'vue'
 import { Soundfont } from 'smplr'
 import SignalsmithStretch, { type StretchNode } from 'signalsmith-stretch'
 import { api, type Analysis, type AudioFile, type Part } from './api'
-import { SmoothTime } from './smooth'
+import { SmoothTime } from 'bapu-player/smooth'
 
 /**
  * 播放引擎：原曲 + 各分轨 + 各声部的 MIDI（采样音色）+ 节拍器，全部走同一个 AudioContext，采样级同步。
@@ -90,15 +90,6 @@ function presetOn(p: Preset, ids: string[], mix: Set<string>, melody: string | u
       return p === 'compare' && melody ? [...accompaniment, midiId(melody)] : accompaniment
     }
   }
-}
-
-/** 变速播放可选的倍数 */
-const RATES = [0.5, 0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 1, 1.1, 1.25, 1.5]
-export const RATE_OPTIONS = RATES.map(r => ({ value: String(r), label: r === 1 ? '原速' : `${r}×` }))
-/** 快（慢）d 档 */
-export function nextRate(rate: number, d: number) {
-  const i = RATES.indexOf(rate)
-  return RATES[Math.max(0, Math.min(RATES.length - 1, (i < 0 ? RATES.indexOf(1) : i) + d))]
 }
 
 const LOOKAHEAD = 0.6

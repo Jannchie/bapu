@@ -8,7 +8,7 @@ import { api, prettyKey, type Analysis, type Download, type Job, type JobOptions
 import ChordChart from './components/ChordChart.vue'
 import DownloadMenu from './components/DownloadMenu.vue'
 import Inspector from './components/Inspector.vue'
-import Library from './components/Library.vue'
+import Library from 'bapu-player/components/Library.vue'
 import LyricsMenu from './components/LyricsMenu.vue'
 import PianoRoll from './components/PianoRoll.vue'
 import Transport from './components/Transport.vue'
@@ -16,7 +16,7 @@ import { engine } from './engine'
 
 // alphaTab 一百多 KB 加字体，只在打开乐谱时加载
 const ScoreView = defineAsyncComponent(() => import('./components/ScoreView.vue'))
-const loadGpView = () => import('./components/GpView.vue')
+const loadGpView = () => import('bapu-player/components/GpView.vue')
 const GpView = defineAsyncComponent(loadGpView)
 
 type View = 'score' | 'chords' | 'roll'
@@ -179,7 +179,8 @@ async function linkRecording(source: string) {
   })
 }
 
-async function remove({ id, title, kind, collection }: Job) {
+async function remove({ id }: { id: string }) {
+  const { title, kind, collection } = jobs.value.find(j => j.id === id)!
   const message = collection ? '只从曲库移除，原来的文件还在。'
     : kind === 'score' ? '曲库里存的这份谱会删掉，无法恢复。' : '音频、分轨和编排修改都会删掉，无法恢复。'
   const yes = await confirm({ title: `删除「${title}」？`, message, confirmLabel: '删除', danger: true })
@@ -350,6 +351,8 @@ function onPick() {
   >
     <Library
       :class="{ 'md:hidden': collapsed }"
+      name="扒谱"
+      add-label="添加歌曲或乐谱"
       :jobs="jobs"
       :selected="selected"
       :uploading="uploading"
@@ -361,7 +364,7 @@ function onPick() {
     />
     <RResizeHandle v-if="!collapsed" v-model="sideWidth" label="曲库宽度" :min="200" :max="400" storage-key="bapu.sideWidth" />
 
-    <GpView v-if="gp" :key="gp.id" :id="gp.id" :name="gp.name" :bytes="gp.bytes" :warnings="gp.info.warnings" :audio="gp.info.audio" @error="fail" />
+    <GpView v-if="gp" :key="gp.id" :id="gp.id" :name="gp.name" :bytes="gp.bytes" :warnings="gp.info.warnings" :audio="gp.info.audio" :load-audio="audio => api.scoreAudio(gp!.id, audio)" @error="fail" />
     <main v-else class="shell__panel" :class="{ 'md:ml-2': collapsed }">
       <div v-if="analysis && selected" class="page">
         <div class="page-top">

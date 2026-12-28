@@ -1,9 +1,10 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import UnoCSS from 'unocss/vite'
+import uno from 'bapu-player/uno.config'
 
 export default defineConfig({
-  plugins: [vue(), UnoCSS()],
+  plugins: [vue(), UnoCSS(uno)],
   server: {
     port: 5173,
     // Windows 上 Git Bash 崩溃会写 bash.exe.stackdump，被锁时 watcher 读到 EBUSY 会让 vite 退出

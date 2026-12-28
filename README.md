@@ -9,17 +9,44 @@
 
 一首 4 分钟的歌在 RTX 3090 上大约 70 秒。
 
-## 运行
+仓库里有两个程序，只靠 `out/library/` 里的文件交接：
+
+| 目录 | 做什么 | 需要 |
+|---|---|---|
+| `player/` | **播放器**：曲库、谱面、指板、移位、跟着录音播放 | Node 22.18 以上 |
+| `src/bapu/`、`web/` | **扒谱**：分轨、转写、编排，和它的界面 | Python、最好有显卡 |
+
+## 播放器
+
+```sh
+pnpm install && pnpm build
+pnpm player                 # 打开 http://localhost:8766
+```
+
+不需要 Python。拖入 Guitar Pro（gp / gp3 / gp4 / gp5 / gpx）或 alphaTex 文件就进曲库。`node player/server/main.ts --library <文件夹> --port <端口>` 换曲库位置和端口。只能在本机打开。
+
+扒好的歌和 PDF 谱由扒谱这边放进曲库，之后播放器自己就能读：
+
+```sh
+uv run bapu-publish         # 全部；只更新有变化的
+uv run bapu-publish <id>    # 指定几首，在播放器里移除过的也放回来
+```
+
+曲库里每首歌一个文件夹，`song.json` 写着曲名、谱和录音在哪、谱和录音怎么对上，格式见 `src/bapu/publish.py` 开头。Guitar Pro 文件和录音留在原处，不拷贝；在播放器里移除只是不再显示，文件不删。
+
+开发时 `pnpm player` 开着，另开 `pnpm --filter bapu-player dev`（5174 端口）。`pnpm --filter bapu-player test` 测试服务。
+
+## 扒谱
 
 需要 Python 3.12、[uv](https://docs.astral.sh/uv/)、pnpm、ffmpeg，最好有 NVIDIA 显卡。
 
 ```sh
 uv sync
-cd web && pnpm install && pnpm build && cd ..
+pnpm install && pnpm build
 uv run bapu-server          # 打开 http://127.0.0.1:8765
 ```
 
-开发前端时另开 `cd web && pnpm dev`（5173 端口，/api 代理到 8765）。
+开发前端时另开 `pnpm --filter web dev`（5173 端口，/api 代理到 8765）。谱面、指板这些两边共用的代码在 `player/src/`，`web` 从那里引入。
 
 只要文件不要界面：
 

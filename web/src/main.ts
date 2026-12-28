@@ -5,6 +5,6 @@ import '@roku-ui/vue/reset.css'
 import '@roku-ui/vue/components.css'
 import 'virtual:uno.css'
 import '@roku-ui/vue/tokens.css'
-import './style.css'
+import 'bapu-player/style.css'
 
 createApp(App).mount('#app')

@@ -4,7 +4,7 @@ import { RButton, RPopover, useConfirm } from '@roku-ui/vue'
 import type { Analysis, NoteData, Part } from '../api'
 import { now } from '../clock'
 import { engine } from '../engine'
-import { scheme } from '../scheme'
+import { scheme } from 'bapu-player/scheme'
 
 const props = defineProps<{ analysis: Analysis; parts: Part[] }>()
 const emit = defineEmits<{

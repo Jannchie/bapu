@@ -1,0 +1,36 @@
+{
+  "name": "bapu-player",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "exports": {
+    "./uno.config": "./uno.config.ts",
+    "./style.css": "./src/style.css",
+    "./*.vue": "./src/*.vue",
+    "./*": "./src/*.ts"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc -b && vite build",
+    "start": "node server/main.ts",
+    "test": "node --test server/*.test.ts"
+  },
+  "dependencies": {
+    "@coderline/alphatab": "^1.9.0",
+    "@roku-ui/vue": "1.0.0-alpha.20",
+    "vue": "^3.5.42"
+  },
+  "devDependencies": {
+    "@jannchie/iconify-json": "^0.22.0",
+    "@types/node": "^24.13.3",
+    "@vitejs/plugin-vue": "^6.0.8",
+    "@vue/tsconfig": "^0.9.1",
+    "typescript": "~6.0.2",
+    "unocss": "^66.13.1",
+    "vite": "^8.3.0",
+    "vue-tsc": "^3.3.11"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "name": "bapu",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "pnpm -r build",
+    "player": "pnpm --filter bapu-player start"
+  }
+}

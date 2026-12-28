@@ -2,8 +2,9 @@
 import { hasOpenLayer, RButton, RPopover, RSegmented, RSelect, vTooltip } from '@roku-ui/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Analysis } from '../api'
-import { barAt, fmtTime, now } from '../clock'
-import { engine, isMidi, nextRate, partOf, PRESETS, RATE_OPTIONS, type Preset, type TrackState } from '../engine'
+import { fmtTime, nextRate, RATE_OPTIONS } from 'bapu-player/time'
+import { barAt, now } from '../clock'
+import { engine, isMidi, partOf, PRESETS, type Preset, type TrackState } from '../engine'
 
 defineOptions({ name: 'PlaybackTransport' })
 const props = defineProps<{ analysis: Analysis | null }>()

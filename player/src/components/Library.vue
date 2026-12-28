@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { RButton, RSidebar, RTree, type TreeNode } from '@roku-ui/vue'
 import { computed, ref, watch } from 'vue'
-import type { Job } from '../api'
 import { cycleScheme, schemeMode } from '../scheme'
+
+/** 曲库里的一首。还在处理的（扒谱）带进度 */
+interface Item { id: string; title: string; collection?: string; state?: string; progress?: number }
 
 defineOptions({ name: 'SongLibrary' })
 // collapsible：打开了一首歌才能收起（收起后从页头展开）。窄屏上侧栏是抽屉，没有收起
-const props = defineProps<{ jobs: Job[]; selected: string | null; uploading: boolean; collapsible?: boolean }>()
-const emit = defineEmits<{ select: [id: string]; remove: [job: Job]; upload: []; collapse: [] }>()
+const props = defineProps<{ name: string; jobs: Item[]; selected: string | null; uploading: boolean; addLabel: string; collapsible?: boolean }>()
+const emit = defineEmits<{ select: [id: string]; remove: [job: Item]; upload: []; collapse: [] }>()
 
 const query = ref('')
 /** 全角半角、大小写都当一样 */
@@ -52,7 +54,7 @@ const schemeLabel = computed(() =>
 <template>
   <RSidebar label="曲库" close-label="关闭">
     <template #header>
-      <span class="page-title">扒谱</span>
+      <span class="page-title">{{ name }}</span>
       <div class="ml-auto flex items-center">
         <RButton :icon="schemeIcon" :label="schemeLabel" size="sm" @click="cycleScheme()" />
         <RButton v-if="collapsible" class="max-md:hidden" icon="i-jannchie-panel-left-close" label="收起曲库" size="sm" @click="emit('collapse')" />
@@ -61,7 +63,7 @@ const schemeLabel = computed(() =>
 
     <template #default="{ close }">
       <RButton class="shrink-0 justify-start" wide icon="i-jannchie-upload" :loading="uploading" @click="emit('upload')">
-        {{ uploading ? '上传中…' : '添加歌曲或乐谱' }}
+        {{ uploading ? '上传中…' : addLabel }}
       </RButton>
 
       <div class="song-search">
@@ -76,8 +78,8 @@ const schemeLabel = computed(() =>
         @activate="n => { if (byId.has(n.key)) { emit('select', n.key); close() } }"
       >
         <template #meta="{ node }">
-          <template v-if="byId.get(node.key)">
-            <span v-if="['running', 'queued'].includes(byId.get(node.key)!.state)" class="num text-xs">{{ Math.round(byId.get(node.key)!.progress * 100) }}%</span>
+          <template v-if="byId.get(node.key)?.state">
+            <span v-if="['running', 'queued'].includes(byId.get(node.key)!.state!)" class="num text-xs">{{ Math.round((byId.get(node.key)!.progress ?? 0) * 100) }}%</span>
             <span v-else-if="byId.get(node.key)!.state === 'error'" class="text-xs text-danger">失败</span>
           </template>
         </template>

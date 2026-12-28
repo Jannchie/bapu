@@ -1,3 +1,5 @@
+import type { BarWarning, ScoreAudio } from 'bapu-player/song'
+
 export interface ScoreEvent {
   start: number
   dur: number
@@ -159,16 +161,6 @@ export interface Job {
   stage: string
   progress: number
   options?: JobOptions
-}
-
-export type BarWarning = { bar: number; text: string }
-
-/** 能跟着谱放的录音（演奏示范、伴奏）。谱上第 t 秒在录音的 offset + t × scale 秒；offset 为 null 是没对齐 */
-export interface ScoreAudio {
-  id: string
-  label: string
-  offset: number | null
-  scale: number
 }
 
 /** 曲库里的吉他谱。tex 是 PDF 还原出的 alphaTex；Guitar Pro 文件是 null，去 scoreFile 取原文件 */

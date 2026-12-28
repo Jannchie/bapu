@@ -4,16 +4,15 @@ import bravuraUrl from '@coderline/alphatab/font/Bravura.woff2?url'
 import soundFontUrl from '@coderline/alphatab/soundfont/sonivox.sf3?url'
 import { hasOpenLayer, RButton, RPopover, RSegmented, RSelect, useSidebar, vTooltip } from '@roku-ui/vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
-import { api as server, type BarWarning, type ScoreAudio } from '../api'
-import { fmtTime } from '../clock'
 import { along, cursorPath, moveTo, SynthClock, TimeCursorHandler, type Path } from '../cursor'
 import { fretboardOn, isStringed, type Position } from '../fretboard'
-import { nextRate, RATE_OPTIONS } from '../engine'
 import { colors, DEFAULT_FORMS, FORMS, fonts, noteSize, paper, paperWidth, recolor, rhythmMode, saveGp, showForms, sizing, toggle, type Form } from '../score-look'
 import { scheme } from '../scheme'
 import { glide, scrollParent } from '../scroll'
 import { useShifts, type Shift } from '../shift'
 import { SmoothTime } from '../smooth'
+import type { BarWarning, ScoreAudio } from '../song'
+import { fmtTime, nextRate, RATE_OPTIONS } from '../time'
 import Fretboard from './Fretboard.vue'
 import LayoutMenu from './LayoutMenu.vue'
 import ShiftMenu from './ShiftMenu.vue'
@@ -22,7 +21,15 @@ import ShiftMenu from './ShiftMenu.vue'
  * 打开的 Guitar Pro 文件，或由 PDF 转成的 alphaTex（这时有 warnings：自检没通过的小节）。
  * 声音由 alphaTab 出，和扒谱用的播放引擎无关：自带的合成器，或 audio 里的录音（演奏示范、伴奏），光标跟着录音走
  */
-const props = defineProps<{ id: string; name: string; bytes: Uint8Array; warnings?: BarWarning[]; audio?: ScoreAudio[] }>()
+const props = defineProps<{
+  id: string
+  name: string
+  bytes: Uint8Array
+  warnings?: BarWarning[]
+  audio?: ScoreAudio[]
+  /** 取一条录音，点到它时才下载 */
+  loadAudio?: (id: string) => Promise<Uint8Array>
+}>()
 const emit = defineEmits<{ error: [e: unknown] }>()
 
 const sidebar = useSidebar()
@@ -37,10 +44,11 @@ const forms = ref<Form[]>([...DEFAULT_FORMS])
 const source = ref('')
 const sources = computed(() => [
   { value: '', label: '合成' },
-  ...(props.audio ?? []).map(a => ({ value: a.id, label: a.offset == null ? `${a.label}（未对齐）` : a.label })),
+  ...(props.audio ?? []).map(a => ({ value: a.id, label: !isAligned(a) ? `${a.label}（未对齐）` : a.label })),
 ])
+const isAligned = (a: ScoreAudio) => a.offset != null || !!a.beats
 const recording = computed(() => props.audio?.find(a => a.id === source.value))
-const unaligned = computed(() => !!recording.value && recording.value.offset == null)
+const unaligned = computed(() => !!recording.value && !isAligned(recording.value))
 
 const st = reactive({
   ready: false, playing: false, time: 0, end: 0, bar: 0, rate: 1,
@@ -187,8 +195,9 @@ function mount() {
     const s = parse(a.settings)
     mix.value = s.tracks.map(() => ({ volume: 1, solo: false }))
     for (const t of s.tracks) if (isStringed(t)) shifts.apply(t)
-    // 默认看第一条弦乐器轨
-    shown.value = [Math.max(0, s.tracks.findIndex(isStringed))]
+    // 默认看扒谱排出的主音吉他，没有就看第一条弦乐器轨
+    const solo = s.tracks.findIndex(t => t.shortName === 'solo')
+    shown.value = [solo >= 0 ? solo : Math.max(0, s.tracks.findIndex(isStringed))]
     score.value = s
   } catch (e) {
     failed.value = isLocked()
@@ -243,8 +252,9 @@ function timeline() {
   return points
 }
 /** 在时间表里从一栏查另一栏：0 是 tick，1 是秒 */
-function convert(value: number, from: 0 | 1): number {
-  const points = timeline()
+const convert = (value: number, from: 0 | 1) => lookup(timeline(), value, from)
+/** 分段直线：points 的两栏都递增，从 from 那栏的值查另一栏 */
+function lookup(points: [number, number][], value: number, from: 0 | 1): number {
   if (points.length < 2) return 0
   const to = from ? 0 : 1
   let lo = 0
@@ -260,16 +270,25 @@ function convert(value: number, from: 0 | 1): number {
 }
 
 /** 每个小节（反复的按演奏顺序展开）的起点落在录音的哪里。片段示范的开头几小节在录音之前，是负数 */
-function syncPoints({ offset, scale }: ScoreAudio) {
+/** 第几 tick 在录音的第几秒 */
+function audioTimeline({ offset, scale, beats }: ScoreAudio): [tick: number, time: number][] {
+  if (!beats) return timeline().map(([tick, time]) => [tick, (offset ?? 0) + time * scale])
+  return bars().slice(0, beats.length).flatMap((bar, i) =>
+    beats[i].map((time, k): [number, number] => [bar.start + ((bar.end - bar.start) * k) / (beats[i].length - 1), time]))
+}
+function syncPoints(audio: ScoreAudio) {
   const seen = new Map<number, number>()
   const points: alphaTab.model.FlatSyncPoint[] = []
   const add = (barIndex: number, barPosition: number, barOccurence: number, tick: number) =>
-    points.push({ barIndex, barPosition, barOccurence, millisecondOffset: ((offset ?? 0) + convert(tick, 0) * scale) * 1000 })
-  for (const bar of bars()) {
+    points.push({ barIndex, barPosition, barOccurence, millisecondOffset: lookup(times, tick, 0) * 1000 })
+  const times = audioTimeline(audio)
+  for (const [i, bar] of bars().entries()) {
     const index = bar.masterBar.index
     const nth = seen.get(index) ?? 0
     seen.set(index, nth + 1)
-    add(index, 0, nth, bar.start)
+    // 跟着录音忽快忽慢的，每一拍都对一次
+    const steps = audio.beats?.[i] ? audio.beats[i].length - 1 : 1
+    for (let k = 0; k < steps; k++) add(index, k / steps, nth, bar.start + ((bar.end - bar.start) * k) / steps)
     if (bar === bars().at(-1)) add(index, 1, nth, bar.end)
   }
   return points
@@ -288,12 +307,21 @@ const audioTime = new SmoothTime()
 /** 听到曲子的第几秒（原速下的秒数） */
 let heard = 0
 
+const audioTimelines = new WeakMap<object, [ScoreAudio, [number, number][]]>()
+/** audioTimeline 每帧要查，按谱的时间表和录音记住 */
+function heardTimeline(audio: ScoreAudio) {
+  const key = timeline()
+  let known = audioTimelines.get(key)
+  if (known?.[0] !== audio) audioTimelines.set(key, (known = [audio, audioTimeline(audio)]))
+  return known[1]
+}
+
 function hearNow() {
   if (!st.playing) return
   const audio = recording.value && audioElement()
   if (recording.value) {
     if (!audio || unaligned.value) return
-    const t = (audioTime.read(audio.currentTime, audio.playbackRate) - (recording.value.offset ?? 0)) / recording.value.scale
+    const t = convert(lookup(heardTimeline(recording.value), audioTime.read(audio.currentTime, audio.playbackRate), 1), 0)
     // 小的倒退是报时的误差，大的是真的跳了
     if (t > heard || heard - t > 0.3) heard = Math.max(0, t)
     return
@@ -394,7 +422,7 @@ async function setSource(id: string) {
   wanted = id
   try {
     // 下载时原来的声音照常放
-    if (audio && !recordings.has(id)) recordings.set(id, await server.scoreAudio(props.id, id))
+    if (audio && props.loadAudio && !recordings.has(id)) recordings.set(id, await props.loadAudio(id))
   } catch (e) {
     emit('error', e)
     return
