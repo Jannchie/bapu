@@ -9,6 +9,7 @@ import json
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -20,18 +21,22 @@ from .notes import Note
 PREVIOUS = "previous"
 MARGIN = 2.5  # 秒：只重扒几小节时，前后多听这么久
 
-Method = Callable[[np.ndarray, int], tuple[list[Note], float | None]]
+Method = Callable[[np.ndarray, int], pipeline.Transcribed]
 
 
 def methods(part: str) -> tuple[str, dict[str, Method]]:
-    """这个声部默认的方法，和能用的全部方法。方法返回 (音符, 音准偏移)，测不出偏移的是 None"""
-    def plain(f: Callable[[np.ndarray, int], list[Note]]) -> Method:
-        return lambda y, sr: (f(y, sr), None)
+    """这个声部默认的方法，和能用的全部方法"""
+    def sing(method: str, y: np.ndarray, sr: int) -> pipeline.Transcribed:
+        r = vocal.both(y, sr, method)
+        return pipeline.Transcribed(r.notes, r.tuning, r.detail)
+
+    def play(method: str, y: np.ndarray, sr: int) -> pipeline.Transcribed:
+        return pipeline.Transcribed(guitar.METHODS[method](y, sr))
 
     if part == "vocals":
-        return vocal.DEFAULT, vocal.METHODS
+        return vocal.DEFAULT, {k: partial(sing, k) for k in vocal.METHODS}
     if part == "guitar":
-        return guitar.DEFAULT, {k: plain(f) for k, f in guitar.METHODS.items()}
+        return guitar.DEFAULT, {k: partial(play, k) for k in guitar.METHODS}
     raise ValueError(f"{part} 没有别的方法可换，能重扒的是 vocals、guitar")
 
 
@@ -40,7 +45,7 @@ class Candidate:
     method: str
     notes: list[dict]
     tuning: float | None = None
-    detail: list[dict] | None = None  # 只有换下来的 previous 有
+    detail: list[dict] | None = None  # 保留经过音的版本，只有人声有
 
     def into(self, raw: dict, part: str) -> dict:
         detail = {k: v for k, v in (raw.get("detail") or {}).items() if k != part}
@@ -87,34 +92,40 @@ def redo(job: Path, part: str, method: str | None = None, bars: tuple[int, int] 
     method = method or default
     if method not in table:
         raise ValueError(f"没有 {method}，{part} 可以用 {'、'.join(table)}")
+    y, sr = _sound(job, part)
     if bars is None:
-        notes, tuning = table[method](*_sound(job, part))
+        new = table[method](y, sr)
         name = method
     else:
-        opts = pipeline.options_of(meta)
-        arr = pipeline.compute(pipeline.load_raw(job), opts)
+        arr = pipeline.compute(pipeline.load_raw(job), pipeline.options_of(meta))
         first, last = bars
         if not 1 <= first <= last <= len(arr.bars):
             raise ValueError(f"小节要在 1–{len(arr.bars)} 之间")
         start, end = arr.bar_times[first - 1], arr.bar_times[last]
         shift = max(0.0, start - MARGIN)
-        y, sr = _sound(job, part)
-        found, _ = table[method](y[int(shift * sr):int((end + MARGIN) * sr)], sr)
-        found = [replace(n, onset=n.onset + shift, offset=n.offset + shift) for n in found]
+        found = table[method](y[int(shift * sr):int((end + MARGIN) * sr)], sr)
+
+        def patch(old: list[dict], new: list[Note]) -> list[Note]:
+            new = [replace(n, onset=n.onset + shift, offset=n.offset + shift) for n in new]
+            return splice([Note(**n) for n in old], new, start, end)
+
         stored = pipeline.with_edits(pipeline.stored_raw(job), pipeline.read_edits(job))
-        current = [Note(**n) for n in pipeline.raw_parts(stored, opts)[part]]
-        notes, tuning = splice(current, found, start, end), None
+        detail = (stored.get("detail") or {}).get(part)
+        # 音准偏移是全曲的，几小节测不准，不换
+        new = pipeline.Transcribed(patch(stored["parts"][part], found.notes), None,
+                                   None if detail is None or found.detail is None else patch(detail, found.detail))
         name = f"{method}@{first}-{last}"
-    _save(job, part, name, Candidate(method, [n.to_dict() for n in notes], tuning))
+    _save(job, part, name, Candidate(method, [n.to_dict() for n in new.notes], new.tuning,
+                                      None if new.detail is None else [n.to_dict() for n in new.detail]))
 
 
 def compare(job: Path, part: str) -> dict[str, dict]:
     """现在的和每个候选各项比较"""
-    raw = pipeline.load_raw(job)
+    raw, opts = pipeline.load_raw(job), pipeline.options_of(read_meta(job))
     sound = _sound(job, part) if part == "guitar" else None
 
     def measure(raw: dict, *, judged: bool = True) -> dict:
-        row = {"音": len(raw["parts"][part]), "对得上": None, "可疑小节": None, "漏音": None}
+        row = {"音": len(pipeline.raw_parts(raw, opts)[part]), "对得上": None, "可疑小节": None, "漏音": None}
         if judged:
             entry = check.check(job, raw, part)["parts"][0]
             bars = entry.get("bars", [])

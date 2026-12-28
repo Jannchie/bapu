@@ -9,7 +9,7 @@ import json
 import logging
 import subprocess
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
 from typing import Callable
@@ -449,6 +449,20 @@ METHODS: dict[str, Callable[[np.ndarray, int], tuple[list[Note], float]]] = {
     "yourmt3_detail": yourmt3_detail,
 }
 DEFAULT = "yourmt3"
+
+
+def both(y: np.ndarray, sr: int, method: str) -> Both:
+    """用指定的方法转写，连保留经过音的版本一起给。不会退回别的方法"""
+    model, _, post = method.partition("_")  # some_detail 这些是同一个模型换后处理，只换 notes
+    if run := {"yourmt3": yourmt3_both, "some": some_both}.get(model):
+        r = run(y, sr)
+        if post == "detail":
+            return replace(r, notes=r.detail)
+        return replace(r, notes=METHODS[method](y, sr)[0]) if post else r
+    notes, tuning = METHODS[method](y, sr)
+    f0, onset = melody.pitch_track(y, sr), onset_envelope(y, sr)
+    detail = refine([[n.onset, n.offset, float(n.pitch)] for n in notes], onset, DETAIL, f0)[0]
+    return Both(notes, tuning, detail, f0, onset)
 
 
 def transcribe(y: np.ndarray, sr: int, method: str = DEFAULT) -> tuple[list[Note], float]:
