@@ -19,12 +19,14 @@ const props = defineProps<{
   /** 现在的位置。每帧都在变，所以传函数，只有用到它的计算跟着变。null：位置不可信（录音没对齐） */
   position: () => Position | null
   playing: boolean
+  /** 谱原地改过几次（移位） */
+  version: number
 }>()
 
 const stringed = computed(() => props.tracks.filter(isStringed))
 const picked = ref(-1)
 const track = computed(() => stringed.value.find(t => t.index === picked.value) ?? stringed.value[0])
-const neck = computed(() => (track.value ? neckOf(track.value) : null))
+const neck = computed(() => (props.version, track.value ? neckOf(track.value) : null))
 
 /** 位置每帧都变，下面几个计算合用一次的结果 */
 const at = computed(() => props.position())

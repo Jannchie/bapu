@@ -407,7 +407,7 @@ function onPick() {
         </div>
 
         <div class="page-body">
-          <ScoreView v-if="view === 'score'" :analysis="analysis" :busy="arranging"
+          <ScoreView v-if="view === 'score' && selected" :id="selected" :key="selected" :analysis="analysis" :busy="arranging"
             :pins="job?.options?.string_overrides === undefined ? undefined : opts.string_overrides" @change="rearrange" />
           <ChordChart v-else-if="view === 'chords'" :analysis="analysis" :chord-mode="chordMode" />
           <PianoRoll v-else :analysis="analysis" :parts="parts" @edit="editPart" @reset="resetPart" />

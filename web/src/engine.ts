@@ -114,19 +114,22 @@ function beatTime(beats: number[], pos: number): number {
   return beats[i] + (pos - i) * (beats[i + 1] - beats[i])
 }
 
+/** 谱上移了八度的声部，一个音该响什么音高。at 是它在谱上的位置（第几小节、小节内第几拍），没量化的声部没有 */
+export type PitchShift = (pitch: number, at?: { bar: number; beat: number }) => number
+
 /** 谱面上的音（量化后、连音线合并）换回秒，听到的就是谱上写的。 */
-function scoreNotes(a: Analysis, part: string): MidiNote[] {
+function scoreNotes(a: Analysis, part: string, shift: PitchShift = p => p): MidiNote[] {
   const tpb = a.ticks_per_beat
   const beats = a.grid.beats
   const out: MidiNote[] = []
-  let cur: { start: number; end: number; pitch: number } | null = null
+  let cur: { start: number; end: number; pitch: number; sounds: number } | null = null
   const flush = () => {
     if (!cur) return
     const t0 = beatTime(beats, cur.start / tpb)
-    out.push({ time: t0, duration: beatTime(beats, cur.end / tpb) - t0, pitch: cur.pitch, velocity: 90 })
+    out.push({ time: t0, duration: beatTime(beats, cur.end / tpb) - t0, pitch: cur.sounds, velocity: 90 })
     cur = null
   }
-  for (const bar of a.bars) {
+  for (const [index, bar] of a.bars.entries()) {
     for (const e of bar.events[part] ?? []) {
       const start = bar.start_beat * tpb + e.start
       if (e.pitch === null) {
@@ -136,7 +139,7 @@ function scoreNotes(a: Analysis, part: string): MidiNote[] {
       if (e.tie_end && cur && cur.pitch === e.pitch) cur.end = start + e.dur
       else {
         flush()
-        cur = { start, end: start + e.dur, pitch: e.pitch }
+        cur = { start, end: start + e.dur, pitch: e.pitch, sounds: shift(e.pitch, { bar: index, beat: e.start / tpb }) }
       }
       if (!e.tie_start) flush()
     }
@@ -145,9 +148,9 @@ function scoreNotes(a: Analysis, part: string): MidiNote[] {
   return out
 }
 
-function rawNotes(part: Part): MidiNote[] {
+function rawNotes(part: Part, shift: PitchShift = p => p): MidiNote[] {
   return part.notes
-    .map(n => ({ time: n.onset, duration: n.offset - n.onset, pitch: n.pitch, velocity: n.velocity }))
+    .map(n => ({ time: n.onset, duration: n.offset - n.onset, pitch: shift(n.pitch), velocity: n.velocity }))
     .sort((x, y) => x.time - y.time)
 }
 
@@ -165,6 +168,7 @@ export class Engine {
   private insts = new Map<string, Inst>()
   private instReady = new Set<string>()
   private midi = new Map<string, MidiNote[]>()
+  private shifts = new Map<string, PitchShift>()
   private cursors = new Map<string, number>()
   private clickCursor = 0
   private timer = 0
@@ -315,7 +319,6 @@ export class Engine {
     const tracks = this.state.tracks
     const index = tracks.findIndex(t => t.id === solo)
     if (a.solo_source) {
-      this.midi.set(solo, scoreNotes(a, 'solo'))
       if (index < 0) {
         tracks.splice(tracks.length - 1, 0, {
           id: solo, label: '主音吉他', on: false, volume: 0.8, loaded: this.instReady.has(solo),
@@ -328,9 +331,24 @@ export class Engine {
       tracks.splice(index, 1)
       if (wasOn) this.applyPreset('midi')
     }
-    // 旋律播谱面上写的音（量化后），听到的就是谱；其他声部播原始转写
-    for (const p of this.parts) this.midi.set(midiId(p.id), p.melody ? scoreNotes(a, p.id) : rawNotes(p))
+    this.writeMidi(a)
+  }
+
+  /** 旋律播谱面上写的音（量化后），听到的就是谱；其他声部播原始转写 */
+  private writeMidi(a: Analysis) {
+    if (a.solo_source) this.midi.set(midiId('solo'), scoreNotes(a, 'solo', this.shifts.get('solo')))
+    for (const p of this.parts) {
+      const shift = this.shifts.get(p.id)
+      this.midi.set(midiId(p.id), p.melody ? scoreNotes(a, p.id, shift) : rawNotes(p, shift))
+    }
     if (this.state.playing) this.seek(this.time())
+  }
+
+  /** 谱面上移了八度的声部（按声部 id），MIDI 跟着谱走 */
+  setShifts(shifts: Map<string, PitchShift>) {
+    if (!shifts.size && !this.shifts.size) return
+    this.shifts = shifts
+    if (this.analysis && this.midi.size) this.writeMidi(this.analysis)
   }
 
   private presetTracks(p: Preset): string[] {

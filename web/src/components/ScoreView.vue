@@ -7,12 +7,14 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import type { Analysis, JobOptions } from '../api'
 import { barAt, now } from '../clock'
 import { along, cursorPath, moveTo, TimeCursorHandler, type MasterBarBounds, type Path } from '../cursor'
-import { engine } from '../engine'
+import { engine, isMidi, type PitchShift } from '../engine'
 import { fretboardOn, isStringed, type Position } from '../fretboard'
 import { A4_WIDTH, colors, DEFAULT_FORMS, FORMS, fonts, INK, noteSize, paper, paperWidth, recolor, rhythmElsewhere, rhythmMode, saveGp, showForms, sizing, toggle, type Form } from '../score-look'
 import { glide, scrollParent, stopGlide } from '../scroll'
+import { isShifted, rangeOfTrack, spotKey, UNSHIFTED, useShifts, type Shift } from '../shift'
 import Fretboard from './Fretboard.vue'
 import LayoutMenu from './LayoutMenu.vue'
+import ShiftMenu from './ShiftMenu.vue'
 
 /**
  * 光标按时间走：每帧按引擎时间摆（moveCursor），见 cursor.ts。小节高亮还由 alphaTab 换，换的时候告诉这边
@@ -48,7 +50,7 @@ class BarCursorHandler extends TimeCursorHandler {
  * 滚动自己管：播放时把当前这一行滚到视口偏上的位置，暂停时只在光标跳到看不见的地方才滚；重新排版后原来看的那一行留在原处。
  */
 
-const props = defineProps<{ analysis: Analysis; pins?: Record<string, number>; busy: boolean }>()
+const props = defineProps<{ id: string; analysis: Analysis; pins?: Record<string, number>; busy: boolean }>()
 const emit = defineEmits<{ change: [patch: Partial<JobOptions>] }>()
 
 function stored<T>(key: string, fallback: T[]): T[] {
@@ -78,7 +80,41 @@ const shown = computed(() => {
   const hit = tracks.value.filter(t => parts.value.includes(t.shortName))
   return hit.length ? hit : tracks.value.slice(0, 1)
 })
-const anyStringed = computed(() => shown.value.some(isStringed))
+const stringed = computed(() => shown.value.filter(isStringed))
+const anyStringed = computed(() => stringed.value.length > 0)
+
+const shifts = useShifts(props.id, t => t.shortName)
+/** 编辑指法时按后端排的原样显示，点的音才对得上 */
+const shiftNow = (t: alphaTab.model.Track) => (editing.value ? UNSHIFTED : shifts.shiftOf(t))
+/** 听着录音（分轨、原曲） */
+const recorded = computed(() => engine.state.tracks.some(t => t.on && t.id !== 'click' && !isMidi(t.id)))
+
+function shiftTracks(list: alphaTab.model.Track[]) {
+  for (const t of list) if (isStringed(t)) shifts.apply(t, shiftNow(t))
+}
+/** 移了八度的声部，MIDI 跟着响谱上的音 */
+function shiftSound(list: alphaTab.model.Track[]) {
+  const map = new Map<string, PitchShift>()
+  for (const t of list) {
+    const { octave } = shiftNow(t)
+    const range = octave ? rangeOfTrack(t) : null
+    if (!range) continue
+    const kept = shifts.resultOf(t)?.keptAt
+    map.set(t.shortName, (pitch, at) => {
+      const to = pitch + octave * 12
+      const stays = at ? kept?.has(spotKey(at.bar, at.beat * 960)) : to < range[0] || to > range[1]
+      return stays ? pitch : to
+    })
+  }
+  engine.setShifts(map)
+}
+function changeShift(t: alphaTab.model.Track, shift: Shift) {
+  const { octave } = shifts.shiftOf(t)
+  shifts.set(t, shift)
+  shiftTracks([t])
+  if (octave !== shift.octave) shiftSound(tracks.value)
+  requestRender()
+}
 
 const editing = ref(false)
 const selectedNote = ref('')
@@ -108,6 +144,12 @@ function pinString(string: number | null) {
   emit('change', { string_overrides: pins })
 }
 
+watch(editing, () => {
+  if (!tracks.value.some(t => isShifted(shifts.shiftOf(t)))) return
+  shiftTracks(tracks.value)
+  shiftSound(tracks.value)
+  requestRender()
+})
 watch(canEdit, enabled => {
   if (!enabled) editing.value = false
 })
@@ -649,6 +691,8 @@ async function load() {
     const s = alphaTab.importer.ScoreLoader.loadAlphaTex(tex, a.settings)
     applySync(s)
     applyStylesheet(s)
+    shiftTracks(s.tracks)
+    shiftSound(s.tracks)
     if (!editing.value && props.analysis.solo_source && s.tracks.some(t => t.shortName === 'solo')) {
       parts.value = ['solo']
       forms.value = ['tabs', 'numbered']
@@ -728,6 +772,8 @@ onBeforeUnmount(() => {
   for (const type of SCROLL_INPUTS) scroller?.removeEventListener(type, onUserScroll)
   scroller?.removeEventListener('scroll', trackAnchor)
   clearTimeout(anchorTimer)
+  // 别的视图画的是没移的音，声音也换回去
+  engine.setShifts(new Map())
   api_.value?.destroy()
 })
 </script>
@@ -764,6 +810,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <button type="button" class="chip" :aria-pressed="fretboardOn && anyStringed" :disabled="!anyStringed" @click="fretboardOn = !fretboardOn">指板</button>
+      <ShiftMenu :tracks="stringed" :shifts="shifts" :recorded="recorded" :disabled="editing" @change="changeShift" />
       <LayoutMenu :host="surface?.parentElement" />
       <button v-if="canEdit" type="button" class="chip" :aria-pressed="editing" :disabled="busy" @click="toggleEditor">
         {{ editing ? '完成指法' : '编辑指法' }}
@@ -800,7 +847,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div ref="surface" class="score__surface score-paper" :class="{ 'is-hidden': state !== 'ready' }" />
-    <Fretboard ref="fretboard" v-if="state === 'ready' && fretboardOn" :tracks="shown" :position="position" :playing="engine.state.playing" />
+    <Fretboard ref="fretboard" v-if="state === 'ready' && fretboardOn" :tracks="shown" :position="position" :playing="engine.state.playing" :version="shifts.version.value" />
   </div>
 </template>
 

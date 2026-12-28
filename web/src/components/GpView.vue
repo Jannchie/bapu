@@ -12,9 +12,11 @@ import { nextRate, RATE_OPTIONS } from '../engine'
 import { colors, DEFAULT_FORMS, FORMS, fonts, noteSize, paper, paperWidth, recolor, rhythmMode, saveGp, showForms, sizing, toggle, type Form } from '../score-look'
 import { scheme } from '../scheme'
 import { glide, scrollParent } from '../scroll'
+import { useShifts, type Shift } from '../shift'
 import { SmoothTime } from '../smooth'
 import Fretboard from './Fretboard.vue'
 import LayoutMenu from './LayoutMenu.vue'
+import ShiftMenu from './ShiftMenu.vue'
 
 /**
  * 打开的 Guitar Pro 文件，或由 PDF 转成的 alphaTex（这时有 warnings：自检没通过的小节）。
@@ -52,7 +54,9 @@ let api: alphaTab.AlphaTabApi | null = null
 
 const tracks = computed(() => score.value?.tracks ?? [])
 const shownTracks = computed(() => tracks.value.filter(t => shown.value.includes(t.index)))
-const anyStringed = computed(() => shownTracks.value.some(isStringed))
+const stringed = computed(() => shownTracks.value.filter(isStringed))
+const anyStringed = computed(() => stringed.value.length > 0)
+const shifts = useShifts(props.id, t => t.index)
 const title = computed(() => score.value?.title || props.name)
 const facts = computed(() => {
   const s = score.value
@@ -182,6 +186,7 @@ function mount() {
   try {
     const s = parse(a.settings)
     mix.value = s.tracks.map(() => ({ volume: 1, solo: false }))
+    for (const t of s.tracks) if (isStringed(t)) shifts.apply(t)
     // 默认看第一条弦乐器轨
     shown.value = [Math.max(0, s.tracks.findIndex(isStringed))]
     score.value = s
@@ -374,6 +379,13 @@ function toBeat() {
   while (slot?.nextBeat && slot.nextBeat.start <= tick) slot = slot.nextBeat
   api.tickPosition = bar.start + (slot?.start ?? 0)
 }
+/** 停下，记住位置，重新装好声音后由 resume 接上 */
+function hold() {
+  if (!api) return
+  pending ??= { tick: api.tickPosition, range: api.playbackRange, playing: st.playing }
+  api.pause()
+  st.ready = false
+}
 /** 换出声的东西：合成器或一条录音。从原来的位置接着放 */
 async function setSource(id: string) {
   const s = score.value
@@ -388,9 +400,7 @@ async function setSource(id: string) {
     return
   }
   if (!api || wanted !== id || source.value === id) return
-  pending ??= { tick: api.tickPosition, range: api.playbackRange, playing: st.playing }
-  api.pause()
-  st.ready = false
+  hold()
   source.value = id
   s.backingTrack = undefined
   if (audio) {
@@ -527,6 +537,17 @@ function seek(e: Event) {
   seeking = true
   api.timePosition = Number((e.target as HTMLInputElement).value) * 1000
 }
+function changeShift(track: alphaTab.model.Track, shift: Shift) {
+  const { octave } = shifts.shiftOf(track)
+  shifts.set(track, shift)
+  shifts.apply(track)
+  keepPlace()
+  render()
+  // 只换把位时声音不变，不用打断播放；放录音时等换回合成器再装
+  if (octave === shift.octave || source.value) return
+  hold()
+  api?.loadMidiForScore()
+}
 function clearRange() {
   if (!api) return
   api.playbackRange = null
@@ -634,6 +655,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <button type="button" class="chip" :aria-pressed="fretboardOn && anyStringed" :disabled="!anyStringed" @click="fretboardOn = !fretboardOn">指板</button>
+          <ShiftMenu :tracks="stringed" :shifts="shifts" :recorded="!!source" @change="changeShift" />
           <LayoutMenu :host="surface?.parentElement" />
         </div>
       </div>
@@ -644,7 +666,7 @@ onBeforeUnmount(() => {
           <p class="empty-text">{{ failed }}</p>
         </div>
         <div v-show="!failed" class="score-paper-host" :class="{ 'gp--unaligned': unaligned }" :data-paper="paperWidth"><div ref="surface" class="score-paper" /></div>
-        <Fretboard v-if="score && fretboardOn" :tracks="shownTracks" :position="position" :playing="st.playing" />
+        <Fretboard v-if="score && fretboardOn" :tracks="shownTracks" :position="position" :playing="st.playing" :version="shifts.version.value" />
       </div>
     </div>
   </main>
