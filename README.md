@@ -111,7 +111,7 @@ uv run bapu-check <任务 id> --part vocals   # 只看一个声部；--json 输�
 | 节拍 | beat_this 出拍点和强拍 → 动态规划逐小节定位小节线（允许段落衔接处的插入小节），和声变化位置辅助 |
 | 主唱旋律 | [YourMT3+](https://github.com/mimbres/YourMT3)（多乐器转写模型，只取歌声），只用主唱轨；「保留经过音」再用 CREPE 音高切分、校正。没装 `tools/YourMT3` 时退回 [SOME](https://github.com/openvpi/SOME)（推理代码移植在 `src/bapu/third_party/some/`）加碎片合并 |
 | 低音 | basic-pitch（ONNX）转写后单音化 |
-| 吉他 | MuScriptor 在吉他分轨上转写，限定只输出吉他类乐器 |
+| 吉他 | MuScriptor 在吉他分轨上转写，限定只输出吉他类乐器。它会失控（无声处照写、一瞬间写几十个音），所以每 5 秒独立转写，去掉无声处和重复的音，仍失控的段改用 basic-pitch |
 | 连奏、滑音 | 回看主唱的 CREPE 音高曲线：两个音之间声音没断、没重新咬字才算连着，走得快记击弦 / 勾弦，慢记滑音；另认滑入、滑出和颤音（`articulation.py`）。连着的两个音指法排在同一根弦上，排不进就不标。只有人声有；阈值是对照曲线定的，没有标注数据可打分 |
 | 六线谱 | 十六分网格量化后，Viterbi 选弦和品：状态是「按法 + 左手把位」，换把收代价，每根弦一个音、跨度 ≤4 品、弦不交叉是硬约束；权重在 GuitarSet 上调过；人声、贝斯用同样的指法算法，节奏沿用简谱那份量化（三连音照写） |
 | 钢琴 / 其他 | basic-pitch 多音转写；分轨比原曲低 30dB 以上视为没有这件乐器 |
@@ -181,7 +181,7 @@ uv pip install -p .venv/Scripts/python.exe transformers==4.39.3
 | 转写 | COnP | COnPOff |
 |---|---|---|
 | basic-pitch | 0.838 | **0.612** |
-| **MuScriptor（现在）** | **0.885** | 0.480 |
+| **MuScriptor（现在）** | **0.886** | 0.484 |
 
 | 指法：与真人选的弦和品相同的比例（真实音符输入，按段平均） | 伴奏 | 独奏 | 全部 |
 |---|---|---|---|

@@ -108,7 +108,7 @@ def monophonize(notes: list[Note], post: Posteriors | None = None) -> list[Note]
 
 
 def drop_bleed(notes: list[Note], y: np.ndarray, sr: int, rel_db: float = -30.0) -> list[Note]:
-    """去掉分离残留：所在位置的声部音量比全曲峰值低 30dB 以上的音。"""
+    """去掉分离残留：所在位置的声部音量比全曲峰值低 rel_db 以上的音。录音结束之后的也去掉。"""
     if not notes:
         return notes
     hop = 512
@@ -117,6 +117,6 @@ def drop_bleed(notes: list[Note], y: np.ndarray, sr: int, rel_db: float = -30.0)
     keep = []
     for n in notes:
         a, b = int(n.onset * sr / hop), max(int(n.offset * sr / hop), int(n.onset * sr / hop) + 1)
-        if 20 * np.log10(rms[a:b].max() / peak + 1e-12) > rel_db:
+        if a < len(rms) and 20 * np.log10(rms[a:b].max() / peak + 1e-12) > rel_db:
             keep.append(n)
     return keep
