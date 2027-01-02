@@ -57,6 +57,8 @@ const st = reactive({
 const played = shallowRef({ index: 0, tick: 0 })
 const volume = ref(1)
 const mix = ref<{ volume: number; solo: boolean }[]>([])
+/** 合成器只放显示着的轨。开着时出声的由显示决定，独奏不起作用 */
+const shownOnly = ref(localStorage.getItem('bapu.shownOnly') === '1')
 let api: alphaTab.AlphaTabApi | null = null
 
 const tracks = computed(() => score.value?.tracks ?? [])
@@ -468,10 +470,17 @@ function applyPlayback() {
   }
   api.metronomeVolume = st.metronome ? 1 : 0
   api.countInVolume = st.countIn ? 1 : 0
-  tracks.value.forEach((t, i) => {
-    api?.changeTrackVolume([t], mix.value[i].volume)
-    api?.changeTrackSolo([t], mix.value[i].solo)
-  })
+  tracks.value.forEach((t, i) => api?.changeTrackVolume([t], mix.value[i].volume))
+  applyAudible()
+}
+
+/** 哪些轨出声 */
+function applyAudible() {
+  if (!api || source.value) return
+  for (const [i, t] of tracks.value.entries()) api.changeTrackSolo([t], !shownOnly.value && mix.value[i].solo)
+  // 有的轨共用 MIDI 通道，显示着的最后设，不被藏起来的轨连带静音
+  api.changeTrackMute(tracks.value, shownOnly.value)
+  api.changeTrackMute(shownTracks.value, false)
 }
 
 /** 谱面跟着光标滚，当前行停在粘住的页头下面 */
@@ -576,7 +585,7 @@ function setVolume(i: number) {
 }
 function setSolo(i: number) {
   mix.value[i].solo = !mix.value[i].solo
-  api?.changeTrackSolo([tracks.value[i]], mix.value[i].solo)
+  applyAudible()
 }
 
 watch(volume, v => api && (api.masterVolume = v))
@@ -585,6 +594,8 @@ watch(() => st.loop, v => api && (api.isLooping = v))
 watch(() => st.metronome, v => api && !source.value && (api.metronomeVolume = v ? 1 : 0))
 watch(() => st.countIn, v => api && !source.value && (api.countInVolume = v ? 1 : 0))
 watch([shown, forms], render)
+watch([shown, shownOnly], applyAudible)
+watch(shownOnly, v => localStorage.setItem('bapu.shownOnly', v ? '1' : '0'))
 watch(noteSize, () => {
   fit(surface.value?.clientWidth ?? 0)
   render()
@@ -707,13 +718,14 @@ onBeforeUnmount(() => {
               :style="{ '--value': `${volume * 100}%` }"
             />
           </div>
+          <button v-if="!source && tracks.length > 1" type="button" class="chip my-1" :aria-pressed="shownOnly" @click="shownOnly = !shownOnly">只放显示的轨</button>
           <div v-for="(m, i) in source ? [] : mix" :key="i" class="gp-mix">
             <span class="truncate">{{ tracks[i]?.name || `音轨 ${i + 1}` }}</span>
             <input
               v-model.number="m.volume" class="slider" type="range" min="0" max="1.5" step="0.01" :aria-label="`${tracks[i]?.name}音量`"
               :style="{ '--value': `${(m.volume / 1.5) * 100}%` }" @input="setVolume(i)"
             />
-            <button type="button" class="chip" :aria-pressed="m.solo" @click="setSolo(i)">独奏</button>
+            <button type="button" class="chip" :aria-pressed="m.solo" :disabled="shownOnly" @click="setSolo(i)">独奏</button>
           </div>
         </div>
       </RPopover>
