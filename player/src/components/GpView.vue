@@ -12,6 +12,7 @@ import { glide, scrollParent } from '../scroll'
 import { useShifts, type Shift } from '../shift'
 import { SmoothTime } from '../smooth'
 import type { BarWarning, ScoreAudio } from '../song'
+import { splitAudio } from '../split'
 import { fmtTime, nextRate, RATE_OPTIONS } from '../time'
 import Fretboard from './Fretboard.vue'
 import ScoreTools from './ScoreTools.vue'
@@ -39,14 +40,21 @@ const failed = ref('')
 const shown = ref<number[]>([0])
 const forms = ref<Form[]>([...DEFAULT_FORMS])
 
-/** 现在出声的：'' 是合成器，其余是 audio 里的 id */
+/** 左声道合成、右声道录音，用来对比 */
+const SPLIT = 'split'
+/** 现在出声的：'' 是合成器，SPLIT 是对比，其余是 audio 里的 id */
 const source = ref('')
+/** 正在准备对比用的音频 */
+const splitting = ref(false)
 const sources = computed(() => [
   { value: '', label: '合成' },
   ...(props.audio ?? []).map(a => ({ value: a.id, label: !isAligned(a) ? `${a.label}（未对齐）` : a.label })),
+  ...(props.audio?.some(isAligned) ? [{ value: SPLIT, label: '对比' }] : []),
 ])
 const isAligned = (a: ScoreAudio) => a.offset != null || !!a.beats
-const recording = computed(() => props.audio?.find(a => a.id === source.value))
+/** 出声的东西用到的录音，对比用第一条对齐了的 */
+const recordingOf = (id: string) => props.audio?.find(a => (id === SPLIT ? isAligned(a) : a.id === id))
+const recording = computed(() => recordingOf(source.value))
 const unaligned = computed(() => !!recording.value && !isAligned(recording.value))
 
 const st = reactive({
@@ -383,8 +391,8 @@ function place() {
 const recordings = new Map<string, Uint8Array>()
 /** 换声音前的位置、选段和是否在放，新的播放器就绪后接上 */
 let pending: { tick: number; range: alphaTab.synth.PlaybackRange | null; playing: boolean } | null = null
-/** 最后一次点的声音：录音还在下载时又点了别的，以后点的为准 */
-let wanted = ''
+/** 第几次换声音：录音还在下载、对比还在合成时又点了别的，以后点的为准 */
+let wanted = 0
 /**
  * 暂停后停在正在响的那一拍开头，接着放时这个音重新响。
  * alphaTab 自己也会这么对，但有的拍它查不到就回到曲首，反复的小节总回到第一遍
@@ -404,27 +412,42 @@ function hold() {
   api.pause()
   st.ready = false
 }
-/** 换出声的东西：合成器或一条录音。从原来的位置接着放 */
+/** 换出声的东西：合成器、一条录音或对比。从原来的位置接着放 */
 async function setSource(id: string) {
   const s = score.value
-  const audio = props.audio?.find(a => a.id === id)
+  const audio = recordingOf(id)
   if (!api || !s) return
-  wanted = id
+  const request = ++wanted
+  const outdated = () => !api || wanted !== request
+  let file: Uint8Array | null | undefined
+  splitting.value = id === SPLIT
   try {
-    // 下载时原来的声音照常放
-    if (audio && props.loadAudio && !recordings.has(id)) recordings.set(id, await props.loadAudio(id))
+    // 下载、合成时原来的声音照常放
+    if (audio && props.loadAudio && !recordings.has(audio.id)) recordings.set(audio.id, await props.loadAudio(audio.id))
+    if (outdated()) return
+    file = audio && recordings.get(audio.id)
+    if (audio && file && id === SPLIT) {
+      const volumes = loudnesses()
+      splitWith = String(volumes)
+      const times = audioTimeline(audio)
+      file = await splitAudio(api, s, {
+        recording: file, volumes, timeOf: tick => interpolate(times, tick, 0), around: strikeSlideTargets, cancelled: outdated,
+      })
+    }
   } catch (e) {
     emit('error', e)
     return
+  } finally {
+    if (wanted === request) splitting.value = false
   }
-  if (!api || wanted !== id || source.value === id) return
+  if (outdated() || (source.value === id && id !== SPLIT)) return
   hold()
   source.value = id
   s.backingTrack = undefined
-  if (audio) {
+  if (audio && file) {
     s.applyFlatSyncPoints(syncPoints(audio))
     s.backingTrack = new alphaTab.model.BackingTrack()
-    s.backingTrack.rawAudioFile = recordings.get(id)
+    s.backingTrack.rawAudioFile = file
   }
   const mode = audio ? alphaTab.PlayerMode.EnabledBackingTrack : alphaTab.PlayerMode.EnabledSynthesizer
   api.settings.player.playerMode = mode
@@ -474,8 +497,23 @@ function applyPlayback() {
   applyAudible()
 }
 
+/** 一条轨实际放多响，不出声是 0 */
+function loudness(i: number) {
+  const solo = mix.value.some(m => m.solo)
+  const audible = shownOnly.value ? shownTracks.value.includes(tracks.value[i]) : !solo || mix.value[i].solo
+  return audible ? mix.value[i].volume : 0
+}
+const loudnesses = () => tracks.value.map((_, i) => loudness(i))
+/** 对比用的音频是按哪些音量合成的 */
+let splitWith = ''
+/** 对比的声音是合成好的，各轨音量变了要重新合成 */
+function refreshSplit() {
+  if ((source.value === SPLIT || splitting.value) && splitWith !== String(loudnesses())) setSource(SPLIT)
+}
+
 /** 哪些轨出声 */
 function applyAudible() {
+  refreshSplit()
   if (!api || source.value) return
   // 有的轨共用 MIDI 通道，先全部取消再设，免得后面的轨把前面的取消掉
   api.changeTrackSolo(tracks.value, false)
@@ -563,6 +601,7 @@ function seek(e: Event) {
 function changeShift(track: alphaTab.model.Track, shift: Shift) {
   const resound = shifts.set(track, shift)
   render()
+  if (resound && (source.value === SPLIT || splitting.value)) setSource(SPLIT)
   // 只换把位时声音不变，不用打断播放；放录音时等换回合成器再装
   if (!resound || source.value) return
   hold()
@@ -698,7 +737,8 @@ onBeforeUnmount(() => {
     <div class="flex flex-wrap items-center gap-1">
       <!-- 放在最左边：出现时不把别的按钮挤开 -->
       <button v-if="st.ranged" type="button" class="chip" @click="clearRange">取消选段</button>
-      <RSegmented v-if="audio?.length" :model-value="source" :options="sources" label="声音" size="sm" @update:model-value="v => setSource(v ?? '')" />
+      <span v-if="splitting" class="text-xs text-text-3" role="status">正在合成…</span>
+      <RSegmented v-if="audio?.length" v-tooltip="sources.some(s => s.value === SPLIT) ? '对比：左声道合成，右声道原曲' : ''" :model-value="source" :options="sources" label="声音" size="sm" @update:model-value="v => setSource(v ?? '')" />
       <RSelect v-model="rate" v-tooltip="'播放速度，不变调（[ 慢一档，] 快一档）'" :options="RATE_OPTIONS" label="播放速度" :set="st.rate !== 1" size="sm" align="end" />
       <button v-tooltip="'在谱面上拖选一段，只循环这一段'" type="button" class="chip" :aria-pressed="st.loop" @click="st.loop = !st.loop">循环</button>
       <button type="button" class="chip" :aria-pressed="st.countIn" :disabled="!!source" @click="st.countIn = !st.countIn">预备拍</button>
@@ -711,18 +751,18 @@ onBeforeUnmount(() => {
         </template>
         <div class="max-h-[60vh] w-80 overflow-y-auto px-3 py-2">
           <div v-if="source" class="gp-mix">
-            <span class="truncate">{{ recording?.label }}</span>
+            <span class="truncate">{{ source === SPLIT ? '总音量' : recording?.label }}</span>
             <input
-              v-model.number="volume" class="slider" type="range" min="0" max="1" step="0.01" aria-label="录音音量"
+              v-model.number="volume" class="slider" type="range" min="0" max="1" step="0.01" :aria-label="source === SPLIT ? '总音量' : '录音音量'"
               :style="{ '--value': `${volume * 100}%` }"
             />
           </div>
-          <button v-if="!source && tracks.length > 1" type="button" class="chip my-1" :aria-pressed="shownOnly" @click="shownOnly = !shownOnly">只放显示的轨</button>
-          <div v-for="(m, i) in source ? [] : mix" :key="i" class="gp-mix">
+          <button v-if="(!source || source === SPLIT) && tracks.length > 1" type="button" class="chip my-1" :aria-pressed="shownOnly" @click="shownOnly = !shownOnly">只放显示的轨</button>
+          <div v-for="(m, i) in source && source !== SPLIT ? [] : mix" :key="i" class="gp-mix">
             <span class="truncate">{{ tracks[i]?.name || `音轨 ${i + 1}` }}</span>
             <input
               v-model.number="m.volume" class="slider" type="range" min="0" max="1.5" step="0.01" :aria-label="`${tracks[i]?.name}音量`"
-              :style="{ '--value': `${(m.volume / 1.5) * 100}%` }" @input="setVolume(i)"
+              :style="{ '--value': `${(m.volume / 1.5) * 100}%` }" @input="setVolume(i)" @change="refreshSplit"
             />
             <button type="button" class="chip" :aria-pressed="m.solo" :disabled="shownOnly" @click="setSolo(i)">独奏</button>
           </div>
