@@ -477,10 +477,9 @@ function applyPlayback() {
 /** 哪些轨出声 */
 function applyAudible() {
   if (!api || source.value) return
-  for (const [i, t] of tracks.value.entries()) api.changeTrackSolo([t], !shownOnly.value && mix.value[i].solo)
-  // 有的轨共用 MIDI 通道，显示着的最后设，不被藏起来的轨连带静音
-  api.changeTrackMute(tracks.value, shownOnly.value)
-  api.changeTrackMute(shownTracks.value, false)
+  // 有的轨共用 MIDI 通道，先全部取消再设，免得后面的轨把前面的取消掉
+  api.changeTrackSolo(tracks.value, false)
+  api.changeTrackSolo(shownOnly.value ? shownTracks.value : tracks.value.filter((_, i) => mix.value[i].solo), true)
 }
 
 /** 谱面跟着光标滚，当前行停在粘住的页头下面 */
